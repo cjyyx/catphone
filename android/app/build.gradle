@@ -1,0 +1,72 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.cjy.catphone'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.cjy.catphone'
+        minSdk 24
+        targetSdk 34
+        versionCode 37
+        versionName '3.25'
+    }
+
+    // 沿用老的目录布局，不搬文件：java/ res/ assets/ manifest 都在上一级
+    sourceSets {
+        main {
+            manifest.srcFile '../AndroidManifest.xml'
+            java.srcDirs = ['../java']
+            res.srcDirs = ['../res']
+            assets.srcDirs = ['../assets']
+        }
+    }
+
+    // 必须沿用老 keystore，否则已装的 App 无法覆盖升级（签名冲突）
+    signingConfigs {
+        release {
+            storeFile file('../catphone.keystore')
+            storePassword '<口令>'
+            keyAlias 'catphone'
+            keyPassword '<口令>'
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+        }
+        debug {
+            signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+// 证书跟着工程走：每次构建前从 server/certs 同步，绝不手改 assets 里的副本
+tasks.register('copyCert', Copy) {
+    from '../server/certs/server.crt'
+    into '../assets'
+    rename { 'catphone_ca.pem' }
+}
+
+tasks.named('preBuild') {
+    dependsOn 'copyCert'
+}
+
+dependencies {
+    implementation 'com.squareup.okhttp3:okhttp:3.14.9'
+    implementation 'com.google.android.material:material:1.11.0'
+}

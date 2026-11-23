@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# catphone APK 构建（不用 Gradle：aapt2 -> javac -> d8 -> zipalign -> apksigner）
+set -euo pipefail
+cd "$(dirname "$0")"
+
+SDK="${ANDROID_SDK_ROOT:-$HOME/android-sdk}"
+BT="$SDK/build-tools/34.0.0"
+JAR="$SDK/platforms/android-34/android.jar"
+export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk-amd64}"
+export PATH="$JAVA_HOME/bin:$PATH"
+
+OUT=build
+rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" assets
+
+# 把主机证书打进 APK（App 只信这一张）
+cp ../server/certs/server.crt assets/catphone_ca.pem
+
+echo "[1/6] aapt2 compile 资源"
+"$BT/aapt2" compile --dir res -o "$OUT/res.zip"
+
+echo "[2/6] aapt2 link"
+"$BT/aapt2" link \
+  -o "$OUT/base.apk" \
+  -I "$JAR" \
+  --manifest AndroidManifest.xml \
+  -A assets \
+  --min-sdk-version 24 \
+  --target-sdk-version 34 \
+  --version-code 1 --version-name 1.0 \
+  "$OUT/res.zip"
+
+echo "[3/6] javac"
+find java -name '*.java' > "$OUT/srcs.txt"
+CP="$JAR:libs/okhttp.jar:libs/okio.jar"
+javac -source 8 -target 8 -nowarn -classpath "$CP" \
+  -d "$OUT/classes" @"$OUT/srcs.txt" 2>&1 | grep -v 'bootstrap class path' || true
+
+echo "[4/6] d8"
+"$BT/d8" --lib "$JAR" --min-api 24 --output "$OUT/dex" \
+  $(find "$OUT/classes" -name '*.class') libs/okhttp.jar libs/okio.jar
+
+echo "[5/6] 塞 dex + zipalign"
+cp "$OUT/base.apk" "$OUT/app.apk"
+python3 - "$OUT" <<'PY'
+import sys, zipfile, os, glob
+out = sys.argv[1]
+apk = os.path.join(out, 'app.apk')
+dexes = sorted(glob.glob(os.path.join(out, 'dex', 'classes*.dex')))
+with zipfile.ZipFile(apk, 'a', zipfile.ZIP_DEFLATED) as z:
+    names = z.namelist()
+    for d in dexes:
+        n = os.path.basename(d)
+        if n not in names:
+            z.write(d, n)
+print('apk dex:', [os.path.basename(d) for d in dexes])
+PY
+"$BT/zipalign" -f 4 "$OUT/app.apk" "$OUT/app-aligned.apk"
+
+echo "[6/6] 签名"
+KS=catphone.keystore
+if [ ! -f "$KS" ]; then
+  keytool -genkeypair -keystore "$KS" -alias catphone -keyalg RSA -keysize 2048 \
+    -validity 10000 -storepass <口令> -keypass <口令> -dname "CN=CatPhone, O=CatPhone" 2>/dev/null
+fi
+"$BT/apksigner" sign --ks "$KS" --ks-pass pass:<口令> --key-pass pass:<口令> \
+  --out "$OUT/catphone.apk" "$OUT/app-aligned.apk"
+"$BT/apksigner" verify "$OUT/catphone.apk" && echo "签名 OK"
+ls -lh "$OUT/catphone.apk"

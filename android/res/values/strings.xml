@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 设备管理器在系统「激活设备管理器」页显示的说明 -->
+    <string name="admin_desc">时段内自动锁屏；只申请「锁屏」这一项能力</string>
+
+    <!-- 无障碍服务（保活用）。description 是开关列表里显示的说明，summary 是展开后的补充 -->
+    <string name="accessibility_desc">保持 catphone 与主机的后台连接（保活）</string>
+    <string name="accessibility_summary">不读取屏幕内容，只在窗口切换时检查连接服务是否还活着</string>
+</resources>

@@ -1,0 +1,27 @@
+# ---- Android 构建产物（Gradle 重新生成） ----
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+
+# ---- 服务端运行时 ----
+server/.venv/
+server/__pycache__/
+server/*.log
+server/store/
+server/diag_server.py
+server/hbtest_server.py
+
+# ---- 密钥：不进版本库 ----
+# 签名密钥（丢了就没法覆盖升级已装的 App，要单独备份）
+android/catphone.keystore
+# TLS 私钥（公钥 server.crt 可以进）
+server/certs/server.key
+# 由 preBuild 从 server/certs/server.crt 自动复制生成
+android/assets/catphone_ca.pem
+
+# ---- 其它 ----
+*.apk
+*.bak
+*.bak-*
+.DS_Store

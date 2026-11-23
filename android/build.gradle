@@ -1,0 +1,4 @@
+// 根构建文件：只负责声明 AGP 版本，具体配置在 app/build.gradle
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}

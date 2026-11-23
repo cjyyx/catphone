@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  保活用无障碍服务的最小配置：
+  - 只收窗口切换事件（不收 contentChanged，事件量小得多）
+  - canRetrieveWindowContent=false：**不读屏幕内容**，只借系统对这个服务的绑定维持进程
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/accessibility_desc"
+    android:summary="@string/accessibility_summary"
+    android:notificationTimeout="200" />
