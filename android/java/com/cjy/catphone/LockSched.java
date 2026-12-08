@@ -276,21 +276,22 @@ final class LockSched {
     /**
      * 到点执行：没锁就锁。已锁/灭屏什么都不做，等下一个节点。
      *
-     * @return null 表示没动作；非 null 是结果文案
+     * 一律返回一句结果文案（跳过也返回原因）——「沉默跳过」让排障只能靠反推，
+     * 所以每个分支都要留下一行日志。
      */
     static String fireDue(Context c) {
         if (!enabled(c)) {
             note(c, "定时锁未启用");
-            return null;
+            return "跳过：未启用";
         }
         List<Win> ws = windows(c);
         if (ws.isEmpty()) {
             note(c, "没有设置时段");
-            return null;
+            return "跳过：没时段";
         }
         if (!inAnyWindow(ws, nowMin())) {
             note(c, "不在时段");
-            return null;
+            return "跳过：不在时段";
         }
         return lockOnce(c);
     }
@@ -313,25 +314,63 @@ final class LockSched {
         return lockOnce(c);
     }
 
-    private static String lockOnce(Context c) {
+    /** 真锁一次；每个分支都返回文案（跳过也返回原因） */
+    static String lockOnce(Context c) {
         if (!adminActive(c)) {
-            note(c, "设备管理器未授权，锁不了");
-            return "设备管理器未授权，锁不了";
+            String m = "设备管理器未授权，锁不了";
+            note(c, m);
+            return m;
         }
         if (locked(c)) {
             note(c, "已锁定（不必再锁）");
-            return null;
+            return "跳过：屏幕灭或已锁";
         }
         try {
             DevicePolicyManager d = (DevicePolicyManager)
                     c.getSystemService(Context.DEVICE_POLICY_SERVICE);
             d.lockNow();
-            note(c, "已锁屏 " + fmtTime(System.currentTimeMillis()));
-            return "已锁屏";
+            String m = "已锁屏 " + fmtTime(System.currentTimeMillis());
+            note(c, m);
+            return m;
         } catch (Throwable t) {
-            note(c, "锁屏失败：" + t);
-            return "锁屏失败：" + t;
+            String m = "锁屏失败：" + t;
+            note(c, m);
+            return m;
         }
+    }
+
+    /**
+     * 最近一个「已经到过」的节点（正好踩上也算）；还没有任何窗口经历过节点就返回 Long.MIN_VALUE。
+     *
+     * 用途：心跳里做漏节点自愈——定时器按 uptime 走，设备深度休眠时那个钟停走，
+     * 一次性 postDelayed 的到点会被整体推后（实测能推后十几分钟）。所以每 15 秒
+     * 顺手比一次「现在是不是已经越过了一个还没处理的节点」，越过了就立刻补锁。
+     */
+    static long lastNodeAt(List<Win> ws, long nowMs) {
+        if (ws.isEmpty()) return Long.MIN_VALUE;
+        Calendar z = Calendar.getInstance();
+        z.setTimeInMillis(nowMs);
+        z.set(Calendar.HOUR_OF_DAY, 0);
+        z.set(Calendar.MINUTE, 0);
+        z.set(Calendar.SECOND, 0);
+        z.set(Calendar.MILLISECOND, 0);
+        long day0 = z.getTimeInMillis();
+
+        long best = Long.MIN_VALUE;
+        for (int d = -1; d <= 1; d++) {
+            long base = day0 + (long) d * 86400_000L;
+            for (Win w : ws) {
+                long s = base + w.start * 60_000L;
+                long e = base + w.end * 60_000L;
+                if (e <= s) e += 86400_000L;
+                if (nowMs < s) continue;            // 这个区间还没开始
+                long ivMs = Math.max(MIN_INTERVAL, w.interval) * 1000L;
+                long upto = Math.min(nowMs, e - 1);  // 结束不含，所以最多算到 e-1ms
+                long node = s + ((upto - s) / ivMs) * ivMs;   // 向下取整 = 最后一个已到节点
+                if (node >= s && node < e && node > best) best = node;
+            }
+        }
+        return best;
     }
 
     /** 给界面用的一句话状态 */

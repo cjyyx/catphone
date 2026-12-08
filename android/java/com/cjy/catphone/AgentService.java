@@ -93,6 +93,9 @@ public class AgentService extends Service {
         startForegroundCompat();
         H.post(this::ensureGhost);
         H.postDelayed(FLUSH_LOG, 5000);
+        // 服务重启不能顺手就锁（用户会看到「明明还没到间隔又被锁了」）：
+        // 把「已处理节点」初始化成此刻最近的那个节点，补锁就只对之后的节点生效。
+        handledNodeAt = LockSched.lastNodeAt(LockSched.windows(this), System.currentTimeMillis());
         H.postDelayed(this::armLock, 1000);
     }
 
@@ -147,13 +150,47 @@ public class AgentService extends Service {
         public void run() {
             try {
                 String r = LockSched.fireDue(AgentService.this);
-                if (r != null) log("定时锁：" + r);
+                log("定时锁：" + r);
+                handledNodeAt = LockSched.lastNodeAt(
+                        LockSched.windows(AgentService.this), System.currentTimeMillis());
             } catch (Throwable t) {
                 log("定时锁检查异常：" + t);
             }
             armLock();      // 开完火就排下一个节点
         }
     };
+
+    /**
+     * 已经处理过的最晚节点（墙钟毫秒）。心跳里的漏节点自愈靠它去重。
+     *
+     * 为什么需要：postDelayed 走的是 uptime 时钟，设备深度休眠时那个钟停走，
+     * 到点会被整体推后（实测：22:31 排的 00:15 节点，实际 00:25:43 才开火，
+     * 中间三个节点根本不存在定时器）。所以挂在 5 秒一拍的日志定时器上顺手比一次，
+     * 越过未处理节点且屏幕亮着没锁就立刻补锁。
+     */
+    private long handledNodeAt = Long.MIN_VALUE;
+
+    private void catchUpLock() {
+        try {
+            if (!LockSched.enabled(this)) return;
+            java.util.List<LockSched.Win> ws = LockSched.windows(this);
+            long now = System.currentTimeMillis();
+            long node = LockSched.lastNodeAt(ws, now);
+            if (node == Long.MIN_VALUE || node <= handledNodeAt) return;
+            if (!LockSched.inAnyWindow(ws, LockSched.nowMin())) return;
+            if (LockSched.locked(this)) {
+                // 灭屏/已在锁屏界面：这个节点本来就不用主动锁，记下别再重复判
+                if (node > handledNodeAt) handledNodeAt = node;
+                return;
+            }
+            String r = LockSched.lockOnce(this);
+            log("补锁：节点 " + LockSched.fmtTime(node)
+                    + " 迟到 " + Math.max(0, (now - node) / 1000) + "s → " + r);
+            handledNodeAt = node;
+        } catch (Throwable t) {
+            log("补锁异常：" + t);
+        }
+    }
 
     /**
      * 只排节点、不开火。
@@ -589,6 +626,7 @@ public class AgentService extends Service {
     private final Runnable FLUSH_LOG = new Runnable() {
         public void run() {
             io.execute(AgentService.this::flushLog);
+            catchUpLock();      // 5 秒一拍：漏节点自愈，定时器被休眠推后也不至于整段丢
             if (running) H.postDelayed(this, 5000);
         }
     };
