@@ -226,6 +226,108 @@ async def run(argv):
                 sys.stderr.write(r["data"]["stderr"])
             return 0
 
+        if a in ("screen", "a11y", "ui"):
+            is_ui = (a == "ui")
+            # 子命令必须是「非选项」的第一个参数：ui --json 不能被当成 sub=--json
+            if is_ui and args and not args[0].startswith("-"):
+                sub, rest = args[0], args[1:]
+            else:
+                sub, rest = "", args
+
+            def opt(name):
+                return rest[rest.index(name) + 1] if name in rest else None
+
+            GLOBAL_ACTS = ("back", "home", "recents", "notifications",
+                           "quick_settings", "power", "lock")
+            if sub in GLOBAL_ACTS:
+                r = await c.call("ui.global", {"name": sub}, timeout=30)
+                if not r.get("ok"):
+                    die("失败：" + str(r.get("error")))
+                d = r["data"]
+                print(f"{d.get('action')} → applied={d.get('applied')}")
+                return 0 if d.get("applied") else 2
+
+            NODE_ACTS = ("click", "long_click", "focus", "select", "expand", "collapse",
+                         "dismiss", "scroll_forward", "scroll_backward", "copy", "paste",
+                         "set_text", "clear")
+            if sub in NODE_ACTS:
+                spec = {}
+                for key, flag in (("text", "--text"), ("id", "--id"), ("desc", "--desc")):
+                    v = opt(flag)
+                    if v is not None:
+                        spec[key] = v
+                if "--contains" in rest:
+                    spec["contains"] = True
+                v = opt("--index")
+                if v is not None:
+                    spec["index"] = int(v)
+                if not spec:
+                    die("要指定定位条件：--text / --id / --desc（可加 --index / --contains）")
+                payload = {"action": sub, "spec": spec}
+                if sub == "set_text":
+                    payload["arg"] = opt("--set") or ""
+                r = await c.call("ui.act", payload, timeout=30)
+                if not r.get("ok"):
+                    die("失败：" + str(r.get("error")))
+                d = r["data"]
+                if not d.get("ok"):
+                    die("失败：" + str(d.get("error")))
+                nd = d.get("node") or {}
+                label = nd.get("t") or nd.get("c") or nd.get("i") or ""
+                print(f"{d.get('action')} applied={d.get('applied')} "
+                      f"命中{d.get('matched')}个 → {str(label)[:50]}")
+                return 0 if d.get("applied") else 2
+
+            if is_ui:
+                r = await c.call("ui.dump", {}, timeout=30)
+                if not r.get("ok"):
+                    die("失败：" + str(r.get("error")))
+                ui = r["data"]
+                if "--json" in rest:
+                    print(json.dumps(ui, ensure_ascii=False, indent=1))
+                    return 0
+                word = opt("--grep") or ""
+                for w in ui.get("windows") or []:
+                    print(f"--- win {w.get('i')} {w.get('type')} "
+                          f"pkg={w.get('pkg')} active={w.get('active')} layer={w.get('layer')}")
+                for n in ui.get("nodes") or []:
+                    label = (n.get("t") or "").strip() or (n.get("c") or "").strip()
+                    if not label:
+                        continue
+                    if word and word not in label:
+                        continue
+                    f = set(n.get("f") or [])
+                    mark = ("*" if "clk" in f else " ") + ("E" if "edt" in f else " ") \
+                           + ("S" if "scr" in f else " ") + ("C" if "ckd" in f else " ")
+                    pkg = (n.get("k") or "").split(".")[-1]
+                    print(f"[{mark}][w{n.get('w')} {pkg}] {label}")
+                return 0
+
+            # screen / a11y：只要带文字的节点，兼容新旧键名（text/t、desc/c、pkg/k）
+            r = await c.call("screen.dump", {}, timeout=20)
+            if not r.get("ok"):
+                die("失败：" + str(r.get("error")))
+            nodes = r["data"].get("nodes") or []
+            if "--json" in args:
+                print(json.dumps(nodes, ensure_ascii=False, indent=1))
+                return 0
+            word = ""
+            if "--grep" in args:
+                word = args[args.index("--grep") + 1]
+            for n in nodes:
+                t = (n.get("text") or n.get("t") or "").strip()
+                d = (n.get("desc") or n.get("c") or "").strip()
+                label = t or d
+                if not label:
+                    continue
+                if word and word not in label:
+                    continue
+                pkg = (n.get("pkg") or n.get("k") or "")
+                pkg = pkg.split(".")[-1] if pkg else ""
+                win = n.get("win", n.get("w"))
+                print(f"[w{win}{' ' + pkg if pkg else ''}] {label}")
+            return 0
+
         if a == "info":
             r = await c.call("info")
             print(json.dumps(r.get("data") or r, indent=2, ensure_ascii=False)); return 0

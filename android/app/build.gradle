@@ -10,8 +10,8 @@ android {
         applicationId 'com.cjy.catphone'
         minSdk 24
         targetSdk 34
-        versionCode 37
-        versionName '3.25'
+        versionCode 41
+        versionName '3.29'
     }
 
     // 沿用老的目录布局，不搬文件：java/ res/ assets/ manifest 都在上一级

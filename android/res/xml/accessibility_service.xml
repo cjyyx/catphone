@@ -1,14 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  保活用无障碍服务的最小配置：
+  保活 + 读屏文本的无障碍服务：
   - 只收窗口切换事件（不收 contentChanged，事件量小得多）
-  - canRetrieveWindowContent=false：**不读屏幕内容**，只借系统对这个服务的绑定维持进程
+  - canRetrieveWindowContent=true：主机侧 `screen dump` 靠它读当前窗口文字（端口/配对码这类）
+  - flagRetrieveInteractiveWindows：需要遍历全部窗口（系统弹窗与 App 窗口不在同一棵树）
+  - 只能读**文字**，图片内容读不到（那要 MediaProjection / screencap）
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagDefault"
-    android:canRetrieveWindowContent="false"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
     android:description="@string/accessibility_desc"
     android:summary="@string/accessibility_summary"
     android:notificationTimeout="200" />

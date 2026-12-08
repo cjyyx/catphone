@@ -4,33 +4,62 @@ import android.accessibilityservice.AccessibilityService;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Rect;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * 无障碍服务，唯一用途是**保活**：让连接服务在用户划掉 App / 系统回收之后还能自己回来。
+ * 无障碍服务：保活 + 读屏 + 节点级操作（一次做到位，不再为「缺某个字段」改版）。
  *
- * 为什么它能做到：无障碍服务是系统长期绑定的组件，ROM 对它的清理远比普通后台进程宽容，
- * 而且授权状态记在系统设置里（`enabled_accessibility_services`），进程被杀了系统会重新绑定它。
+ * 1) 保活：onServiceConnected 拉起连接服务；窗口切换事件里节流自检（60s 一次）
+ * 2) 读屏：dumpUi() 输出**全量 UI 树**——所有节点（不只带文字的），带
+ *    text/desc/hint/error/paneTitle/tooltip/role、包名、类名、viewId、屏幕坐标、
+ *    状态位（可点/可编辑/可滚动/勾选/选中/焦点/禁用/密码/不可见）、inputType、
+ *    maxTextLength、子节点数、支持的 action 列表，外加窗口层信息（类型/层级/活动/包名/边界）。
+ *    配置里 canRetrieveWindowContent=true + flagRetrieveInteractiveWindows。
+ * 3) 操作：performAction 系列——click/long_click/set_text/focus/select/expand/collapse/
+ *    dismiss/scroll_forward/scroll_backward/copy/paste，以及 global（back/home/recents/
+ *    通知栏/快捷设置/电源菜单/锁屏）。定位方式：text / id / desc / contains / index。
  *
- * 只做两件事，不读屏幕内容（配置里 canRetrieveWindowContent=false）：
- *   1) onServiceConnected → 起来就把连接服务拉起来
- *   2) onAccessibilityEvent → 节流后自检，连接服务没了就拉起
- *
- * 节流是必须的：无障碍事件（窗口切换）一天能来上千次，每次都 try startForegroundService
- * 既费电也可能被系统判定滥用。
+ * 边界：只能读**文字与结构**，读不到像素（截图要 MediaProjection 每次授权，或 adb shell）。
  */
+
 public class KeepAlive extends AccessibilityService {
 
     /** 事件驱动自检的最小间隔：60 秒内的多次窗口切换只查一次 */
     private static final long CHECK_GAP_MS = 60_000L;
+
+    /** 当前活着的服务实例；读屏/操作靠它，没连上就是 null */
+    private static volatile KeepAlive INST;
+
+    /** 遍历上限：深度与条数都封顶，否则深列表页会拖死主线程（3000 节点实测仍 <100ms） */
+    private static final int MAX_DEPTH = 40;
+    private static final int MAX_NODES = 3000;
+
+    /** 动作定位时最多收集多少个同名节点 */
+    private static final int MATCH_LIMIT = 32;
 
     private long lastCheck = 0;
 
     @Override
     public void onServiceConnected() {
         super.onServiceConnected();
+        INST = this;
         NotiListener.dlog(getApplicationContext(), "keepalive 无障碍服务已连接");
         lastCheck = System.currentTimeMillis();
         kick("无障碍服务连接");
@@ -52,6 +81,7 @@ public class KeepAlive extends AccessibilityService {
 
     @Override
     public boolean onUnbind(Intent intent) {
+        INST = null;
         NotiListener.dlog(getApplicationContext(), "keepalive 无障碍服务被解绑（用户关了开关或系统回收）");
         return super.onUnbind(intent);
     }
@@ -65,6 +95,449 @@ public class KeepAlive extends AccessibilityService {
         } catch (Throwable t) {
             NotiListener.dlog(getApplicationContext(), "keepalive 启动连接服务失败：" + t);
         }
+    }
+
+    // ======================= 读屏：全量 UI 树 =======================
+
+    /** 主线程：把当前所有窗口的完整节点树拍平成 JSON */
+    static JSONObject dumpUi() {
+        KeepAlive s = INST;
+        if (s == null) return null;
+        JSONObject out = new JSONObject();
+        JSONArray nodes = new JSONArray();
+        JSONArray wins = new JSONArray();
+        try {
+            List<AccessibilityWindowInfo> ws = s.getWindows();
+            if (ws != null) {
+                int wi = 0;
+                for (AccessibilityWindowInfo w : ws) {
+                    try {
+                        JSONObject wo = new JSONObject();
+                        wo.put("i", wi);
+                        wo.put("type", winType(w.getType()));
+                        wo.put("layer", w.getLayer());
+                        wo.put("active", w.isActive());
+                        wo.put("focused", w.isFocused());
+                        Rect wb = new Rect();
+                        w.getBoundsInScreen(wb);
+                        wo.put("b", rectArr(wb));
+                        AccessibilityNodeInfo root = w.getRoot();
+                        if (root != null) {
+                            String wpkg = str(root.getPackageName());
+                            if (!wpkg.isEmpty()) wo.put("pkg", wpkg);
+                            wins.put(wo);
+                            collect(root, wi, nodes, 0, "w" + wi);
+                        } else {
+                            wins.put(wo);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    wi++;
+                }
+            }
+            if (nodes.length() == 0) {
+                AccessibilityNodeInfo act = s.getRootInActiveWindow();
+                if (act != null) collect(act, 99, nodes, 0, "a");
+            }
+            out.put("windows", wins);
+            out.put("nodes", nodes);
+            out.put("count", nodes.length());
+            try {
+                out.put("screen", new JSONArray()
+                        .put(s.getResources().getDisplayMetrics().widthPixels)
+                        .put(s.getResources().getDisplayMetrics().heightPixels));
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable t) {
+            NotiListener.dlog(s.getApplicationContext(), "ui.dump 失败：" + t);
+        }
+        return out;
+    }
+
+    /** 递归收集节点；空字段不写，减少体积。path 只作调试用（定位不依赖它） */
+    private static void collect(AccessibilityNodeInfo n, int win, JSONArray out, int depth, String path) {
+        if (n == null || depth > MAX_DEPTH || out.length() >= MAX_NODES) return;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("p", path);
+            o.put("w", win);
+            if (depth > 0) o.put("d", depth);
+
+            String text = str(n.getText());
+            if (!text.isEmpty()) o.put("t", text);
+            String desc = str(n.getContentDescription());
+            if (!desc.isEmpty()) o.put("c", desc);
+            if (Build.VERSION.SDK_INT >= 26) {
+                String hint = str(n.getHintText());
+                if (!hint.isEmpty()) o.put("h", hint);
+                String tip = str(n.getTooltipText());
+                if (!tip.isEmpty()) o.put("tip", tip);
+            }
+            if (Build.VERSION.SDK_INT >= 28) {
+                String pane = str(n.getPaneTitle());
+                if (!pane.isEmpty()) o.put("pane", pane);
+            }
+            String err = str(n.getError());
+            if (!err.isEmpty()) o.put("err", err);
+
+            String pkg = str(n.getPackageName());
+            if (!pkg.isEmpty()) o.put("k", pkg);
+            String cls = str(n.getClassName());
+            if (!cls.isEmpty()) o.put("l", cls);
+            String id = n.getViewIdResourceName();
+            if (id != null && !id.isEmpty()) o.put("i", id);
+
+            Rect b = new Rect();
+            n.getBoundsInScreen(b);
+            o.put("b", rectArr(b));
+
+            JSONArray f = flags(n);
+            if (f.length() > 0) o.put("f", f);
+            if (n.getInputType() != 0) o.put("it", n.getInputType());
+            if (n.getMaxTextLength() > 0) o.put("ml", n.getMaxTextLength());
+
+            int cnt = n.getChildCount();
+            if (cnt > 0) o.put("ch", cnt);
+            JSONArray acts = actions(n);
+            if (acts.length() > 0) o.put("a", acts);
+
+            out.put(o);
+            for (int i = 0; i < cnt && out.length() < MAX_NODES; i++) {
+                collect(n.getChild(i), win, out, depth + 1, path + "/" + i);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static JSONArray flags(AccessibilityNodeInfo n) {
+        JSONArray f = new JSONArray();
+        try {
+            if (n.isClickable()) f.put("clk");
+            if (n.isLongClickable()) f.put("lclk");
+            if (n.isEditable()) f.put("edt");
+            if (n.isScrollable()) f.put("scr");
+            if (n.isCheckable()) f.put("chk");
+            if (n.isChecked()) f.put("ckd");
+            if (n.isSelected()) f.put("sel");
+            if (n.isFocusable()) f.put("foc");
+            if (n.isFocused()) f.put("focused");
+            if (!n.isEnabled()) f.put("off");
+            if (n.isPassword()) f.put("pwd");
+            if (!n.isVisibleToUser()) f.put("hidden");
+        } catch (Throwable ignored) {
+        }
+        return f;
+    }
+
+    private static JSONArray actions(AccessibilityNodeInfo n) {
+        JSONArray a = new JSONArray();
+        try {
+            List<AccessibilityNodeInfo.AccessibilityAction> list = n.getActionList();
+            if (list == null) return a;
+            for (AccessibilityNodeInfo.AccessibilityAction ac : list) {
+                String name = actionName(ac.getId());
+                if (name != null && !a.toString().contains("\"" + name + "\"")) a.put(name);
+            }
+        } catch (Throwable ignored) {
+        }
+        return a;
+    }
+
+    private static String actionName(int id) {
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK.getId()) return "click";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_LONG_CLICK.getId()) return "long_click";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS.getId()) return "focus";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_FOCUS.getId()) return "clear_focus";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SELECT.getId()) return "select";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_SELECTION.getId()) return "clear_selection";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.getId()) return "scroll_forward";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.getId()) return "scroll_backward";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT.getId()) return "set_text";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_EXPAND.getId()) return "expand";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_COLLAPSE.getId()) return "collapse";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS.getId()) return "dismiss";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_COPY.getId()) return "copy";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_PASTE.getId()) return "paste";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_CUT.getId()) return "cut";
+        if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_SELECTION.getId()) return "set_selection";
+        return null;
+    }
+
+    // ======================= 操作：节点级动作 =======================
+
+    /**
+     * 主线程：按 text/id/desc 定位节点并执行动作。
+     * spec: {text, id, desc, contains(bool), index(第几个匹配, 默认0)}
+     * 返回 {ok, applied, node:{...}}；找不到返回 ok=false。
+     */
+    static JSONObject act(String action, JSONObject spec, String arg) {
+        KeepAlive s = INST;
+        if (s == null) return null;
+        JSONObject r = new JSONObject();
+        try {
+            List<AccessibilityNodeInfo> hits = findNodes(s, spec);
+            int idx = spec.optInt("index", 0);
+            if (hits.isEmpty()) {
+                r.put("ok", false);
+                r.put("error", "没找到目标节点（text/id/desc 都不匹配）");
+                return r;
+            }
+            if (idx < 0 || idx >= hits.size()) {
+                r.put("ok", false);
+                r.put("error", "匹配到 " + hits.size() + " 个节点，index=" + idx + " 越界");
+                return r;
+            }
+            AccessibilityNodeInfo node = hits.get(idx);
+            boolean applied;
+            if ("click".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            else if ("long_click".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
+            else if ("focus".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+            else if ("select".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_SELECT);
+            else if ("expand".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_EXPAND);
+            else if ("collapse".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_COLLAPSE);
+            else if ("dismiss".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_DISMISS);
+            else if ("scroll_forward".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+            else if ("scroll_backward".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+            else if ("copy".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_COPY);
+            else if ("paste".equals(action)) applied = node.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+            else if ("clear".equals(action)) {
+                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                Bundle b0 = new Bundle();
+                b0.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "");
+                applied = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b0);
+            } else if ("set_text".equals(action)) {
+                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                Bundle b = new Bundle();
+                b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, arg == null ? "" : arg);
+                applied = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+            } else {
+                r.put("ok", false);
+                r.put("error", "不认识的动作：" + action);
+                return r;
+            }
+            r.put("ok", true);
+            r.put("action", action);
+            r.put("applied", applied);
+            r.put("matched", hits.size());
+            r.put("node", describe(node));
+        } catch (Throwable t) {
+            try {
+                r.put("ok", false);
+                r.put("error", String.valueOf(t));
+            } catch (Throwable ignored) {
+            }
+        }
+        return r;
+    }
+
+    /** 主线程：系统级动作 */
+    static JSONObject global(String name) {
+        KeepAlive s = INST;
+        if (s == null) return null;
+        JSONObject r = new JSONObject();
+        try {
+            int g;
+            if ("back".equals(name)) g = GLOBAL_ACTION_BACK;
+            else if ("home".equals(name)) g = GLOBAL_ACTION_HOME;
+            else if ("recents".equals(name)) g = GLOBAL_ACTION_RECENTS;
+            else if ("notifications".equals(name)) g = GLOBAL_ACTION_NOTIFICATIONS;
+            else if ("quick_settings".equals(name)) g = GLOBAL_ACTION_QUICK_SETTINGS;
+            else if ("power".equals(name)) g = GLOBAL_ACTION_POWER_DIALOG;
+            else if ("lock".equals(name)) {
+                if (Build.VERSION.SDK_INT < 28) {
+                    r.put("ok", false);
+                    r.put("error", "锁屏动作需要 Android 9+");
+                    return r;
+                }
+                g = GLOBAL_ACTION_LOCK_SCREEN;
+            } else {
+                r.put("ok", false);
+                r.put("error", "不认识的系统动作：" + name
+                        + "（back/home/recents/notifications/quick_settings/power/lock）");
+                return r;
+            }
+            r.put("ok", true);
+            r.put("action", name);
+            r.put("applied", s.performGlobalAction(g));
+        } catch (Throwable t) {
+            try {
+                r.put("ok", false);
+                r.put("error", String.valueOf(t));
+            } catch (Throwable ignored) {
+            }
+        }
+        return r;
+    }
+
+    private static List<AccessibilityNodeInfo> findNodes(KeepAlive s, JSONObject spec) {
+        List<AccessibilityNodeInfo> roots = new ArrayList<>();
+        try {
+            List<AccessibilityWindowInfo> ws = s.getWindows();
+            if (ws != null) {
+                for (AccessibilityWindowInfo w : ws) {
+                    AccessibilityNodeInfo root = w.getRoot();
+                    if (root != null) roots.add(root);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (roots.isEmpty()) {
+            AccessibilityNodeInfo act = s.getRootInActiveWindow();
+            if (act != null) roots.add(act);
+        }
+        String text = spec.optString("text", "");
+        String id = spec.optString("id", "");
+        String desc = spec.optString("desc", "");
+        boolean contains = spec.optBoolean("contains", false);
+        List<AccessibilityNodeInfo> out = new ArrayList<>();
+        for (AccessibilityNodeInfo root : roots) {
+            matchAll(root, text, id, desc, contains, 0, out);
+            if (out.size() >= MATCH_LIMIT) break;
+        }
+        return out;
+    }
+
+    private static void matchAll(AccessibilityNodeInfo n, String text, String id, String desc,
+                                 boolean contains, int depth, List<AccessibilityNodeInfo> out) {
+        if (n == null || depth > MAX_DEPTH || out.size() >= MATCH_LIMIT) return;
+        try {
+            boolean hasCond = !text.isEmpty() || !id.isEmpty() || !desc.isEmpty();
+            boolean ok = hasCond;
+            if (ok && !text.isEmpty()) {
+                String t = str(n.getText());
+                String c = str(n.getContentDescription());
+                ok = contains ? (t.contains(text) || c.contains(text)) : (t.equals(text) || c.equals(text));
+            }
+            if (ok && !desc.isEmpty()) {
+                String c = str(n.getContentDescription());
+                ok = contains ? c.contains(desc) : c.equals(desc);
+            }
+            if (ok && !id.isEmpty()) {
+                String rid = n.getViewIdResourceName();
+                ok = rid != null && (contains ? rid.contains(id) : rid.equals(id));
+            }
+            if (ok) out.add(n);
+            int cnt = n.getChildCount();
+            for (int i = 0; i < cnt; i++) matchAll(n.getChild(i), text, id, desc, contains, depth + 1, out);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ======================= 线程封装：一律切主线程 =======================
+
+    /** 后台线程入口：切主线程 dump 全量树，最多等 5 秒；超时或服务没连上返回 null */
+    static JSONObject dumpUiBlocking() {
+        final AtomicReference<JSONObject> box = new AtomicReference<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try {
+                    box.set(dumpUi());
+                } catch (Throwable ignored) {
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+        }
+        return box.get();
+    }
+
+    static JSONObject actBlocking(final String action, final JSONObject spec, final String arg) {
+        final AtomicReference<JSONObject> box = new AtomicReference<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try {
+                    box.set(act(action, spec == null ? new JSONObject() : spec, arg));
+                } catch (Throwable ignored) {
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+        }
+        return box.get();
+    }
+
+    static JSONObject globalBlocking(final String name) {
+        final AtomicReference<JSONObject> box = new AtomicReference<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try {
+                    box.set(global(name));
+                } catch (Throwable ignored) {
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+        }
+        return box.get();
+    }
+
+    /** 旧接口（screen.dump）：只留带文字的节点，保持老调用方不变 */
+    static JSONArray dumpNodesBlocking() {
+        JSONObject ui = dumpUiBlocking();
+        if (ui == null) return null;
+        JSONArray all = ui.optJSONArray("nodes");
+        JSONArray out = new JSONArray();
+        if (all == null) return out;
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject n = all.optJSONObject(i);
+            if (n == null) continue;
+            boolean hasText = n.has("t") && !n.optString("t").isEmpty();
+            boolean hasDesc = n.has("c") && !n.optString("c").isEmpty();
+            if (hasText || hasDesc) out.put(n);
+        }
+        return out;
+    }
+
+    // ======================= 小工具 =======================
+
+    private static String str(CharSequence cs) {
+        return cs == null ? "" : cs.toString();
+    }
+
+    private static JSONArray rectArr(Rect r) {
+        return new JSONArray().put(r.left).put(r.top).put(r.right).put(r.bottom);
+    }
+
+    private static JSONObject describe(AccessibilityNodeInfo n) throws Exception {
+        JSONObject o = new JSONObject();
+        Rect b = new Rect();
+        n.getBoundsInScreen(b);
+        o.put("b", rectArr(b));
+        String t = str(n.getText());
+        if (!t.isEmpty()) o.put("t", t);
+        String c = str(n.getContentDescription());
+        if (!c.isEmpty()) o.put("c", c);
+        String id = n.getViewIdResourceName();
+        if (id != null && !id.isEmpty()) o.put("i", id);
+        String cls = str(n.getClassName());
+        if (!cls.isEmpty()) o.put("l", cls);
+        o.put("clk", n.isClickable());
+        o.put("edt", n.isEditable());
+        return o;
+    }
+
+    private static String winType(int t) {
+        if (t == AccessibilityWindowInfo.TYPE_APPLICATION) return "app";
+        if (t == AccessibilityWindowInfo.TYPE_INPUT_METHOD) return "ime";
+        if (t == AccessibilityWindowInfo.TYPE_SYSTEM) return "system";
+        if (t == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) return "a11y_overlay";
+        if (t == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER) return "split";
+        return String.valueOf(t);
     }
 
     /** 系统设置里是否已为本 App 打开无障碍服务 */

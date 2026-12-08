@@ -157,6 +157,34 @@ public class Ops {
             return ok(new JSONObject().put("deleted", n).put("rules", rules.size()));
         }
         // 「清空全库」接口已按用户要求移除，删数据只能走 notify.purge（按规则）
+        if ("ui.dump".equals(op)) {
+            // 全量 UI 树：所有节点 + 状态位 + 动作表 + 窗口层
+            JSONObject ui = KeepAlive.dumpUiBlocking();
+            if (ui == null) {
+                return err("读不到界面：无障碍服务未连接或读树超时（检查设置里 catphone 无障碍开关）");
+            }
+            return ok(ui);
+        }
+        if ("ui.act".equals(op)) {
+            String action = a.optString("action", "");
+            JSONObject spec = a.optJSONObject("spec");
+            JSONObject r = KeepAlive.actBlocking(action, spec, a.optString("arg", null));
+            if (r == null) return err("操作失败：无障碍服务未连接或等待主线程超时");
+            return ok(r);
+        }
+        if ("ui.global".equals(op)) {
+            JSONObject r = KeepAlive.globalBlocking(a.optString("name", ""));
+            if (r == null) return err("操作失败：无障碍服务未连接或等待主线程超时");
+            return ok(r);
+        }
+        if ("screen.dump".equals(op)) {
+            // 无障碍读屏：拿所有窗口的文字节点。不依赖 App 在前台（服务本身由系统绑定）
+            JSONArray nodes = KeepAlive.dumpNodesBlocking();
+            if (nodes == null) {
+                return err("读不到屏幕：无障碍服务未连接（设置里 catphone 的无障碍开关是否开着），或读窗口超时");
+            }
+            return ok(new JSONObject().put("nodes", nodes).put("count", nodes.length()));
+        }
         if ("clip.get".equals(op)) return clipGet(ctx);
         if ("clip.set".equals(op)) return clipSet(ctx, a);
         // 相机 / 录音：Android 14+ 禁止后台访问，交给前台 Activity 做
