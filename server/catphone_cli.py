@@ -22,6 +22,11 @@ catphone CLI —— 在主机上操作手机（像 adb 一样用）。走本机�
   catphone_cli.py photo [front|back] [路径]
   catphone_cli.py rec [秒数] [路径]
   catphone_cli.py notif | sms [--limit N] | contacts | calllog | clip [新内容]
+  catphone_cli.py shot [路径] [--width N] [--quality N]   # 截屏（无障碍自带，无弹窗授权）
+  catphone_cli.py ui tap <x> <y> [--ms 60]                # 坐标点击（无节点时用）
+  catphone_cli.py ui swipe <x1> <y1> <x2> <y2> [毫秒]     # 坐标滑动
+  catphone_cli.py ui pinch <cx> <cy> [倍率] [毫秒]        # 双指缩放（>1 放大）
+  catphone_cli.py ui | screen | a11y                      # 读屏文字（节点树）
 
 服务端地址可用 CATPHONE_CLI_ADDR 覆盖（默认 ws://127.0.0.1:7789）
 """
@@ -226,6 +231,27 @@ async def run(argv):
                 sys.stderr.write(r["data"]["stderr"])
             return 0
 
+        if a in ("shot", "screenshot"):
+            path = args[0] if args and not args[0].startswith("-") else None
+            if path:
+                path = os.path.expanduser(path)
+            payload = {"quality": 80}
+            if "--quality" in args:
+                payload["quality"] = int(args[args.index("--quality") + 1])
+            if "--width" in args:
+                payload["max_width"] = int(args[args.index("--width") + 1])
+            r = await c.call("screen.shot", payload, timeout=30)
+            if not r.get("ok"):
+                die("失败：" + str(r.get("error")))
+            d = r["data"]
+            raw = base64.b64decode(d["b64"])
+            if not path:
+                path = os.path.join(os.getcwd(), "shot_%s.jpg" % time.strftime("%Y%m%d_%H%M%S"))
+            with open(path, "wb") as f:
+                f.write(raw)
+            print(f"{path}  {d.get('w')}x{d.get('h')}  {human(len(raw))}  q={d.get('quality')}")
+            return 0
+
         if a in ("screen", "a11y", "ui"):
             is_ui = (a == "ui")
             # 子命令必须是「非选项」的第一个参数：ui --json 不能被当成 sub=--json
@@ -277,6 +303,43 @@ async def run(argv):
                 print(f"{d.get('action')} applied={d.get('applied')} "
                       f"命中{d.get('matched')}个 → {str(label)[:50]}")
                 return 0 if d.get("applied") else 2
+
+            # 坐标手势：界面上没有可点节点时（游戏/画布/自绘控件）只能按坐标打
+            if sub in ("tap", "swipe", "pinch"):
+                nums = []
+                for t in rest:
+                    if t.startswith("-"):
+                        continue
+                    try:
+                        nums.append(float(t))
+                    except ValueError:
+                        pass
+                spec: dict = {"type": sub}
+                if sub == "tap":
+                    if len(nums) < 2:
+                        die("用法：ui tap <x> <y> [--ms 60]")
+                    spec.update(x=nums[0], y=nums[1])
+                    spec["ms"] = 60
+                elif sub == "swipe":
+                    if len(nums) < 4:
+                        die("用法：ui swipe <x1> <y1> <x2> <y2> [毫秒]")
+                    spec.update(x1=nums[0], y1=nums[1], x2=nums[2], y2=nums[3])
+                    spec["ms"] = int(nums[4]) if len(nums) > 4 else 300
+                else:
+                    if len(nums) < 2:
+                        die("用法：ui pinch <cx> <cy> [倍率=2.0] [毫秒=400]")
+                    spec.update(cx=nums[0], cy=nums[1])
+                    spec["scale"] = nums[2] if len(nums) > 2 else 2.0
+                    spec["ms"] = int(nums[3]) if len(nums) > 3 else 400
+                mv = opt("--ms")
+                if mv:
+                    spec["ms"] = int(mv)
+                r = await c.call("ui.gesture", {"spec": spec}, timeout=30)
+                if not r.get("ok"):
+                    die("失败：" + str(r.get("error")))
+                d = r["data"]
+                print(f"{d.get('type')} 完成（{d.get('ms')}ms）")
+                return 0
 
             if is_ui:
                 r = await c.call("ui.dump", {}, timeout=30)

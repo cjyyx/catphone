@@ -185,6 +185,22 @@ public class Ops {
             }
             return ok(new JSONObject().put("nodes", nodes).put("count", nodes.length()));
         }
+        if ("screen.shot".equals(op)) {
+            // 无障碍自带截屏（API 30+，无弹窗授权）。返回 JPEG 的 base64，不落手机盘。
+            int q = a == null ? 80 : a.optInt("quality", 80);
+            int mw = a == null ? 0 : a.optInt("max_width", 0);
+            JSONObject shot = KeepAlive.shotBlocking(q, mw);
+            if (shot.has("err")) return err(shot.optString("err"));
+            return ok(shot);
+        }
+        if ("ui.gesture".equals(op)) {
+            // 坐标级手势：tap / swipe / pinch。给「没有可点节点」的界面用
+            JSONObject spec = a == null ? null : a.optJSONObject("spec");
+            if (spec == null) return err("需要 spec（{\"type\":\"tap\",\"x\":..,\"y\":..} 这种）");
+            JSONObject g = KeepAlive.gestureBlocking(spec);
+            if (!g.optBoolean("ok")) return err(g.optString("error", "手势执行失败"));
+            return ok(g);
+        }
         if ("clip.get".equals(op)) return clipGet(ctx);
         if ("clip.set".equals(op)) return clipSet(ctx, a);
         // 相机 / 录音：Android 14+ 禁止后台访问，交给前台 Activity 做

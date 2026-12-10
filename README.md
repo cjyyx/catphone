@@ -20,6 +20,13 @@
 | 5. 省电策略「无限制」 | **灭屏不掉线** | **灭屏约 20 秒后被系统冻结断连** |
 | 6. 关掉本 App 的通知 | 通知栏彻底看不到 | **App 会自动做**（见下） |
 | 7. 授予设备管理器（「锁定」页按钮） | 定时锁定能锁屏 | `lockNow()` 直接 SecurityException，时段内锁不了 |
+| 8. **无障碍服务**（「设置 → 无障碍 → catphone」打开） | 读屏文字、节点操作、**截屏**、坐标手势全靠它 | 这四类命令直接报「无障碍服务未连接」 |
+
+> ⚠️ **无障碍的第 8 项不是可选项**：`ui / screen / shot / ui tap` 全部依赖它。
+> 覆盖升级（同签名覆盖安装）会让 App 进程重启、无障碍服务自动重绑，
+> **实测新属性直接生效、不用手动关开**（2026-12-10 在 13 Pro / Android 16 上验过）。
+> 只有在系统没重绑、仍缓存旧 service info 时才报「没有截屏能力」，
+> 那种情况下去「设置 → 无障碍 → catphone」关掉再打开一次。
 
 > 🔕 **常驻通知已默认隐藏**：App 启动时会用 `revokeSelfPermissionOnKill` 自动撤掉自己的通知权限。
 > 没有通知权限时前台服务仍然成立（实测 Android 16 `isForeground=true`、连接正常），
@@ -98,9 +105,53 @@ python3 catphone_cli.py notif              # 通知缓存
 python3 catphone_cli.py photo [front|back] # 拍照
 python3 catphone_cli.py rec 5              # 录音 N 秒
 python3 catphone_cli.py sms ; contacts ; calllog ; clip
+python3 catphone_cli.py shot [路径] --width 720     # 截屏（无障碍自带，无弹窗授权）
+python3 catphone_cli.py ui tap 540 1200             # 坐标点击（无节点可点时用）
+python3 catphone_cli.py ui swipe 540 1600 540 600   # 坐标滑动
+python3 catphone_cli.py ui pinch 540 1200 2.0       # 双指放大（倍率 <1 = 捏合缩小）
 ```
 
 `python3 test_all.py` 跑 16 项回归。
+
+---
+
+## 三之一、截屏与坐标手势（v3）
+
+补齐两件「原来只能靠 adb」的事：**看见像素**、**按坐标操作**。
+
+### 截屏：无障碍自带，不需要 MediaProjection
+
+```bash
+python3 catphone_cli.py shot                       # 存到当前目录 shot_时间.jpg
+python3 catphone_cli.py shot ~/p.jpg --width 720   # 缩到 720 宽，省流量
+python3 catphone_cli.py shot --quality 95          # JPEG 质量（默认 80）
+```
+
+- 走 `AccessibilityService.takeScreenshot()`（**Android 11 / API 30 起**），
+  **没有授权弹窗**，也不需要 adb / shell / root。
+  旧注释里「截图要 MediaProjection 每次授权」那条结论已作废。
+- 图片在手机内存里压成 JPEG 直接走 WebSocket 回来，**不落手机盘**。
+- 前置：无障碍服务开着，且 `accessibility_service.xml` 里 `canTakeScreenshot="true"`（已配）。
+- 覆盖升级后无障碍会自动重绑、属性直接生效（2026-12-10 实测，Android 16 上没手动关开就能截）。
+  只有在系统缓存旧 service info 时才报「没有截屏能力」，那时去「设置 → 无障碍 → catphone」关掉再打开一次。
+- 改代码别踩这个坑：`takeScreenshot` 回调给的是包着 `HardwareBuffer` 的
+  `Config.HARDWARE` 位图，**这种位图不能直接 `compress()`**，必须先 `copy(ARGB_8888)`。
+
+### 坐标手势：节点打不到的地方用
+
+```bash
+python3 catphone_cli.py ui tap 540 1200            # 点一下（默认 60ms）
+python3 catphone_cli.py ui swipe 540 1600 540 600  # 从下往上滑，300ms
+python3 catphone_cli.py ui pinch 540 1200 2.0      # 以 (540,1200) 为中心双指张开 2 倍
+```
+
+- 走 `dispatchGesture`，**API 24+ 全支持**，不需要额外权限。但 XML 里**必须**有
+  `android:canPerformGestures="true"`（API 30+）：少了它，`dispatchGesture` 返回 true、
+  回调却永远不来，命令只会「超时」而屏幕毫无变化——2026-12-10 实测就是这个原因，不是代码写错。
+- 坐标自动夹到屏幕范围内；`scale > 1` 是张开（放大），`< 1` 是捏合（缩小）。
+- 什么时候用它：游戏、画布、自绘控件、WebView 局部这些**没有可点节点**的界面。
+  这时 `ui click --text ...` 会「命中 0 个」，只能按坐标打。
+- 手势会被其他触摸打断（返回「手势被系统取消」），别在人在操作手机时跑。
 
 ---
 
@@ -192,6 +243,8 @@ python3 catphone_cli.py lock set --interval 45                         # 只把�
 | 后台读短信/联系人/通话/剪贴板 | Android 15/16 硬限制，必须 App 在前台，命令会直接返回提示 |
 | 超大文件 | 下发到手机的文件在内存里攒完再落盘，几百 MB 以上要留意 |
 | 录音/拍照 | 需要屏幕亮着且权限给全 |
+| 截屏（shot） | 需要 **Android 11+** 且无障碍服务开着；升级安装后要**关掉再打开一次**无障碍才生效 |
+| 坐标手势（ui tap/swipe/pinch） | 只按坐标打，不认控件；被真人触摸打断会返回「被系统取消」 |
 | 定时锁定 | 靠设备管理器的 force-lock；检查任务挂在常驻前台服务上，进程被系统冻结/杀掉时不会到点锁 |
 
 ---

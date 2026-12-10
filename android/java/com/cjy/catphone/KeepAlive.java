@@ -1,15 +1,21 @@
 package com.cjy.catphone;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.accessibilityservice.GestureDescription;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Path;
 import android.graphics.Rect;
+import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -17,9 +23,11 @@ import android.view.accessibility.AccessibilityWindowInfo;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -36,7 +44,12 @@ import java.util.concurrent.atomic.AtomicReference;
  *    dismiss/scroll_forward/scroll_backward/copy/paste，以及 global（back/home/recents/
  *    通知栏/快捷设置/电源菜单/锁屏）。定位方式：text / id / desc / contains / index。
  *
- * 边界：只能读**文字与结构**，读不到像素（截图要 MediaProjection 每次授权，或 adb shell）。
+ * 4) 像素：shotBlocking() 走无障碍自带的 takeScreenshot()（API 30+，**无弹窗授权**），
+ *    输出 JPEG。不再需要 MediaProjection 或 adb/shell——那条老结论已作废。
+ * 5) 手势：gestureBlocking() 用 dispatchGesture 做坐标级 tap/swipe/pinch，
+ *    补上「界面上没有可点节点」（游戏、画布、自绘控件）时 node 动作打不到的空。
+ *
+ * 边界：读屏只给文字与结构；像素只有截屏那一路，且需要 canTakeScreenshot 能力（API 30+）。
  */
 
 public class KeepAlive extends AccessibilityService {
@@ -501,6 +514,264 @@ public class KeepAlive extends AccessibilityService {
             if (hasText || hasDesc) out.put(n);
         }
         return out;
+    }
+
+    // ======================= 像素：无障碍自带截屏 =======================
+
+    /**
+     * 截屏（API 30+）。成功：{b64, w, h, quality, bytes}；失败：{err:"..."}。
+     *
+     * 为什么不用 MediaProjection：那玩意每次都要弹授权、进程被杀还得重来。
+     * AccessibilityService.takeScreenshot() 只要无障碍服务开着就能用，没有弹窗。
+     * 代价：需要 canTakeScreenshot 能力，且**装新包后必须去设置里把无障碍关掉再打开一次**才生效。
+     */
+    static JSONObject shotBlocking(final int quality, final int maxWidth) {
+        JSONObject out = new JSONObject();
+        try {
+            KeepAlive s = INST;
+            if (s == null) return out.put("err", "无障碍服务未连接（设置里 catphone 的无障碍开关）");
+            if (Build.VERSION.SDK_INT < 30) {
+                return out.put("err", "本机 Android " + Build.VERSION.RELEASE
+                        + " 不支持无障碍截屏（需要 Android 11 / API 30 以上）");
+            }
+            AccessibilityServiceInfo si = s.getServiceInfo();
+            if (si == null || (si.getCapabilities()
+                    & AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0) {
+                return out.put("err", "无障碍服务没有截屏能力：装完新包后到「设置→无障碍→catphone」"
+                        + "关掉再打开一次（系统只在服务重新绑定时重读 canTakeScreenshot），然后重试");
+            }
+            Shot30.grab(s, quality, maxWidth, out);
+        } catch (Throwable t) {
+            try {
+                out.remove("err");
+                out.put("err", "截屏失败：" + t.getClass().getSimpleName() + ": " + t.getMessage());
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 只被 SDK>=30 调用：takeScreenshot 及其相关类型都关在这里，
+     * minSdk 24 的老机器永远走不到，不会触发类校验错误。
+     */
+    @android.annotation.TargetApi(30)
+    private static final class Shot30 {
+
+        static void grab(final KeepAlive s, final int quality, final int maxWidth,
+                         final JSONObject out) throws Exception {
+            final AtomicReference<Bitmap> got = new AtomicReference<>();
+            final AtomicReference<String> fail = new AtomicReference<>();
+            final CountDownLatch latch = new CountDownLatch(1);
+            final Executor exec = new Executor() {
+                @Override public void execute(Runnable r) {
+                    new Thread(r, "catphone-shot").start();
+                }
+            };
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override public void run() {
+                    try {
+                        // 0 = Display.DEFAULT_DISPLAY
+                        s.takeScreenshot(0, exec, new AccessibilityService.TakeScreenshotCallback() {
+                            @Override public void onSuccess(AccessibilityService.ScreenshotResult res) {
+                                try {
+                                    HardwareBuffer hb = res.getHardwareBuffer();
+                                    Bitmap hard = Bitmap.wrapHardwareBuffer(hb, res.getColorSpace());
+                                    // HARDWARE 位图不能直接 compress，必须先 copy 成 ARGB_8888；
+                                    // 拿到的 HardwareBuffer 要自己关（ScreenshotResult 没有 close()）
+                                    Bitmap soft = hard == null ? null
+                                            : hard.copy(Bitmap.Config.ARGB_8888, false);
+                                    if (hard != null) hard.recycle();
+                                    if (hb != null) hb.close();
+                                    got.set(soft);
+                                } catch (Throwable t) {
+                                    fail.set("解出位图失败：" + t.getClass().getSimpleName()
+                                            + ": " + t.getMessage());
+                                } finally {
+                                    latch.countDown();
+                                }
+                            }
+
+                            @Override public void onFailure(int errorCode) {
+                                fail.set("系统拒绝了截屏，errorCode=" + errorCode);
+                                latch.countDown();
+                            }
+                        });
+                    } catch (Throwable t) {
+                        fail.set("调用 takeScreenshot 抛异常：" + t.getClass().getSimpleName()
+                                + ": " + t.getMessage());
+                        latch.countDown();
+                    }
+                }
+            });
+            if (!latch.await(8, TimeUnit.SECONDS)) {
+                out.put("err", "截屏超时（8 秒）：无障碍可能被系统挂了，重开一次 App 再试");
+                return;
+            }
+            if (fail.get() != null) {
+                out.put("err", fail.get());
+                return;
+            }
+            Bitmap bm = got.get();
+            if (bm == null) {
+                out.put("err", "截屏返回空位图");
+                return;
+            }
+            try {
+                int q = Math.max(1, Math.min(100, quality));
+                Bitmap use = bm;
+                Bitmap scaled = null;
+                if (maxWidth > 0 && bm.getWidth() > maxWidth) {
+                    int w = maxWidth;
+                    int h = Math.max(1, Math.round(bm.getHeight() * (maxWidth / (float) bm.getWidth())));
+                    scaled = Bitmap.createScaledBitmap(bm, w, h, true);
+                    use = scaled;
+                }
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                boolean ok = use.compress(Bitmap.CompressFormat.JPEG, q, bos);
+                int w = use.getWidth(), h = use.getHeight();
+                if (scaled != null) scaled.recycle();
+                if (!ok) {
+                    out.put("err", "JPEG 压缩失败");
+                    return;
+                }
+                out.put("b64", android.util.Base64.encodeToString(
+                        bos.toByteArray(), android.util.Base64.NO_WRAP));
+                out.put("w", w);
+                out.put("h", h);
+                out.put("quality", q);
+                out.put("bytes", bos.size());
+            } finally {
+                bm.recycle();
+            }
+        }
+    }
+
+    // ======================= 手势：坐标级操作 =======================
+
+    /**
+     * 坐标手势（API 24+ dispatchGesture）。spec：
+     *   {"type":"tap","x":..,"y":..,"ms":60}
+     *   {"type":"swipe","x1":..,"y1":..,"x2":..,"y2":..,"ms":300}
+     *   {"type":"pinch","cx":..,"cy":..,"scale":2.0,"ms":400,"radius":200}
+     * 成功 {ok:true,type,ms}；失败 {ok:false,error:"..."}。
+     *
+     * 用途：界面上没有可点节点时（游戏、画布、自绘控件、WebView 局部）node 动作打不到，只能按坐标打。
+     */
+    static JSONObject gestureBlocking(final JSONObject spec) {
+        final JSONObject r = new JSONObject();
+        final KeepAlive s = INST;
+        if (s == null) return putErr(r, "无障碍服务未连接（设置里 catphone 的无障碍开关）");
+        if (spec == null) return putErr(r, "需要 spec");
+
+        final String type = spec.optString("type", "");
+        final int ms = Math.max(1, Math.min(10_000, spec.optInt("ms",
+                "swipe".equals(type) || "pinch".equals(type) ? 300 : 60)));
+        final android.util.DisplayMetrics dm = s.getResources().getDisplayMetrics();
+        final int sw = Math.max(1, dm.widthPixels - 1);
+        final int sh = Math.max(1, dm.heightPixels - 1);
+
+        GestureDescription gd;
+        try {
+            GestureDescription.Builder b = new GestureDescription.Builder();
+            if ("tap".equals(type) || "swipe".equals(type)) {
+                Path p = new Path();
+                if ("tap".equals(type)) {
+                    float x = clamp(spec.optDouble("x", 0), 0, sw);
+                    float y = clamp(spec.optDouble("y", 0), 0, sh);
+                    p.moveTo(x, y);
+                } else {
+                    float x1 = clamp(spec.optDouble("x1", 0), 0, sw);
+                    float y1 = clamp(spec.optDouble("y1", 0), 0, sh);
+                    float x2 = clamp(spec.optDouble("x2", 0), 0, sw);
+                    float y2 = clamp(spec.optDouble("y2", 0), 0, sh);
+                    p.moveTo(x1, y1);
+                    p.lineTo(x2, y2);
+                }
+                b.addStroke(new GestureDescription.StrokeDescription(p, 0, ms));
+            } else if ("pinch".equals(type)) {
+                float cx = clamp(spec.optDouble("cx", dm.widthPixels / 2.0), 0, sw);
+                float cy = clamp(spec.optDouble("cy", dm.heightPixels / 2.0), 0, sh);
+                double scale = spec.optDouble("scale", 2.0);
+                if (scale <= 0) return putErr(r, "scale 必须 > 0（>1 张开 / <1 捏合）");
+                float radius = (float) Math.max(1, spec.optDouble("radius", 200));
+                // 两指沿 x 轴对开：scale>1 手指分开（放大），<1 靠拢（缩小）
+                float leftFrom = clamp(cx - radius, 0, sw), rightFrom = clamp(cx + radius, 0, sw);
+                float leftTo = clamp(cx - radius * scale, 0, sw), rightTo = clamp(cx + radius * scale, 0, sw);
+                Path p1 = new Path();
+                p1.moveTo(leftFrom, cy);
+                p1.lineTo(leftTo, cy);
+                Path p2 = new Path();
+                p2.moveTo(rightFrom, cy);
+                p2.lineTo(rightTo, cy);
+                b.addStroke(new GestureDescription.StrokeDescription(p1, 0, ms));
+                b.addStroke(new GestureDescription.StrokeDescription(p2, 0, ms));
+            } else {
+                return putErr(r, "不认识的 type：" + type + "（只支持 tap / swipe / pinch）");
+            }
+            gd = b.build();
+        } catch (Throwable t) {
+            return putErr(r, "构造手势失败：" + t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+
+        final GestureDescription gesture = gd;
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<String> fail = new AtomicReference<>();
+        final AtomicReference<Boolean> done = new AtomicReference<>(Boolean.FALSE);
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try {
+                    boolean dispatched = s.dispatchGesture(gesture,
+                            new AccessibilityService.GestureResultCallback() {
+                                @Override public void onCompleted(GestureDescription d) {
+                                    done.set(Boolean.TRUE);
+                                    latch.countDown();
+                                }
+
+                                @Override public void onCancelled(GestureDescription d) {
+                                    fail.set("手势被系统取消（可能被其他触摸打断，或无障碍服务被限流）");
+                                    latch.countDown();
+                                }
+                            }, null);
+                    if (!dispatched) {
+                        fail.set("dispatchGesture 返回 false：手势没被受理（坐标越界或服务刚断开）");
+                        latch.countDown();
+                    }
+                } catch (Throwable t) {
+                    fail.set("dispatchGesture 抛异常：" + t.getClass().getSimpleName()
+                            + ": " + t.getMessage());
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            if (!latch.await(ms / 1000 + 5, TimeUnit.SECONDS)) {
+                return putErr(r, "手势等结果超时");
+            }
+        } catch (InterruptedException ignored) {
+        }
+        if (fail.get() != null) return putErr(r, fail.get());
+        try {
+            r.put("ok", done.get() == Boolean.TRUE);
+            r.put("type", type);
+            r.put("ms", ms);
+        } catch (Throwable ignored) {
+        }
+        return r;
+    }
+
+    private static JSONObject putErr(JSONObject r, String msg) {
+        try {
+            r.put("ok", false);
+            r.put("error", msg);
+        } catch (Throwable ignored) {
+        }
+        return r;
+    }
+
+    private static float clamp(double v, float lo, float hi) {
+        if (Double.isNaN(v)) return lo;
+        return (float) Math.max(lo, Math.min(hi, v));
     }
 
     // ======================= 小工具 =======================

@@ -4,13 +4,21 @@
   - 只收窗口切换事件（不收 contentChanged，事件量小得多）
   - canRetrieveWindowContent=true：主机侧 `screen dump` 靠它读当前窗口文字（端口/配对码这类）
   - flagRetrieveInteractiveWindows：需要遍历全部窗口（系统弹窗与 App 窗口不在同一棵树）
-  - 只能读**文字**，图片内容读不到（那要 MediaProjection / screencap）
+  - canTakeScreenshot=true（API 30+）：无障碍服务自带截屏，**不需要 MediaProjection 弹窗授权**，
+    也不需要 adb/shell。注意：改这个属性后，手机上要把本服务关掉再打开一次才会生效。
+  - canPerformGestures=true（API 30+）：**必须是 true，否则 dispatchGesture 返回 true 但手势不生效、
+    回调也不来**（表现为「命令超时，屏幕毫无变化」，2026-12-10 实测定责）。
+  - isAccessibilityTool=true（API 31+）：声明本服务是辅助工具，减少被系统当成可疑服务限制。
+  - 读屏只能拿到**文字与结构**；像素靠 canTakeScreenshot，坐标操作靠 canPerformGestures
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:canPerformGestures="true"
+    android:isAccessibilityTool="true"
     android:description="@string/accessibility_desc"
     android:summary="@string/accessibility_summary"
     android:notificationTimeout="200" />
