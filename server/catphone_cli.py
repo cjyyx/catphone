@@ -26,7 +26,10 @@ catphone CLI —— 在主机上操作手机（像 adb 一样用）。走本机�
   catphone_cli.py ui tap <x> <y> [--ms 60]                # 坐标点击（无节点时用）
   catphone_cli.py ui swipe <x1> <y1> <x2> <y2> [毫秒]     # 坐标滑动
   catphone_cli.py ui pinch <cx> <cy> [倍率] [毫秒]        # 双指缩放（>1 放大）
-  catphone_cli.py ui | screen | a11y                      # 读屏文字（节点树）
+  catphone_cli.py ui | screen | a11y                      # 读屏文字（节点树，带 w2/3 路径）
+  catphone_cli.py ui click --path w2/3                    # 按路径精确定位（同名元素不点错）
+  catphone_cli.py ui click --path w2/3 --text 确定         # 路径 + 校验，对不上就报错不点
+  catphone_cli.py ui click --class android.widget.Button  # 按控件类型匹配
 
 服务端地址可用 CATPHONE_CLI_ADDR 覆盖（默认 ws://127.0.0.1:7789）
 """
@@ -278,7 +281,8 @@ async def run(argv):
                          "set_text", "clear")
             if sub in NODE_ACTS:
                 spec = {}
-                for key, flag in (("text", "--text"), ("id", "--id"), ("desc", "--desc")):
+                for key, flag in (("text", "--text"), ("id", "--id"), ("desc", "--desc"),
+                                  ("class", "--class"), ("path", "--path")):
                     v = opt(flag)
                     if v is not None:
                         spec[key] = v
@@ -288,7 +292,8 @@ async def run(argv):
                 if v is not None:
                     spec["index"] = int(v)
                 if not spec:
-                    die("要指定定位条件：--text / --id / --desc（可加 --index / --contains）")
+                    die("要指定定位条件：--path / --text / --id / --desc / --class"
+                        "（可加 --index / --contains）")
                 payload = {"action": sub, "spec": spec}
                 if sub == "set_text":
                     payload["arg"] = opt("--set") or ""
@@ -363,7 +368,8 @@ async def run(argv):
                     mark = ("*" if "clk" in f else " ") + ("E" if "edt" in f else " ") \
                            + ("S" if "scr" in f else " ") + ("C" if "ckd" in f else " ")
                     pkg = (n.get("k") or "").split(".")[-1]
-                    print(f"[{mark}][w{n.get('w')} {pkg}] {label}")
+                    where = n.get("p") or ("w" + str(n.get("w")))
+                    print(f"[{mark}][{where} {pkg}] {label}")
                 return 0
 
             # screen / a11y：只要带文字的节点，兼容新旧键名（text/t、desc/c、pkg/k）

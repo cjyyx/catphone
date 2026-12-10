@@ -288,11 +288,32 @@ public class KeepAlive extends AccessibilityService {
         if (s == null) return null;
         JSONObject r = new JSONObject();
         try {
-            List<AccessibilityNodeInfo> hits = findNodes(s, spec);
-            int idx = spec.optInt("index", 0);
+            // path 优先：dump 里给出的绝对路径，同名元素不会点错
+            String path = spec.optString("path", "");
+            List<AccessibilityNodeInfo> hits;
+            int idx = 0;
+            if (!path.isEmpty()) {
+                AccessibilityNodeInfo byPath = findByPath(s, path);
+                if (byPath == null) {
+                    r.put("ok", false);
+                    r.put("error", "path 找不到节点：" + path + "（界面变过就重新 dump 一次，path 只在当次界面有效）");
+                    return r;
+                }
+                String why = specMismatch(byPath, spec);
+                if (why != null) {
+                    r.put("ok", false);
+                    r.put("error", "path 指到的节点" + why + "，界面结构可能变了，重新 dump 再试");
+                    return r;
+                }
+                hits = new ArrayList<>();
+                hits.add(byPath);
+            } else {
+                hits = findNodes(s, spec);
+                idx = spec.optInt("index", 0);
+            }
             if (hits.isEmpty()) {
                 r.put("ok", false);
-                r.put("error", "没找到目标节点（text/id/desc 都不匹配）");
+                r.put("error", "没找到目标节点（text/id/desc/class 都不匹配）");
                 return r;
             }
             if (idx < 0 || idx >= hits.size()) {
@@ -401,20 +422,21 @@ public class KeepAlive extends AccessibilityService {
         String text = spec.optString("text", "");
         String id = spec.optString("id", "");
         String desc = spec.optString("desc", "");
+        String cls = spec.optString("class", "");
         boolean contains = spec.optBoolean("contains", false);
         List<AccessibilityNodeInfo> out = new ArrayList<>();
         for (AccessibilityNodeInfo root : roots) {
-            matchAll(root, text, id, desc, contains, 0, out);
+            matchAll(root, text, id, desc, cls, contains, 0, out);
             if (out.size() >= MATCH_LIMIT) break;
         }
         return out;
     }
 
-    private static void matchAll(AccessibilityNodeInfo n, String text, String id, String desc,
+    private static void matchAll(AccessibilityNodeInfo n, String text, String id, String desc, String cls,
                                  boolean contains, int depth, List<AccessibilityNodeInfo> out) {
         if (n == null || depth > MAX_DEPTH || out.size() >= MATCH_LIMIT) return;
         try {
-            boolean hasCond = !text.isEmpty() || !id.isEmpty() || !desc.isEmpty();
+            boolean hasCond = !text.isEmpty() || !id.isEmpty() || !desc.isEmpty() || !cls.isEmpty();
             boolean ok = hasCond;
             if (ok && !text.isEmpty()) {
                 String t = str(n.getText());
@@ -429,11 +451,71 @@ public class KeepAlive extends AccessibilityService {
                 String rid = n.getViewIdResourceName();
                 ok = rid != null && (contains ? rid.contains(id) : rid.equals(id));
             }
+            if (ok && !cls.isEmpty()) {
+                String l = str(n.getClassName());
+                ok = contains ? l.contains(cls) : l.equals(cls);
+            }
             if (ok) out.add(n);
             int cnt = n.getChildCount();
-            for (int i = 0; i < cnt; i++) matchAll(n.getChild(i), text, id, desc, contains, depth + 1, out);
+            for (int i = 0; i < cnt; i++) matchAll(n.getChild(i), text, id, desc, cls, contains, depth + 1, out);
         } catch (Throwable ignored) {
         }
+    }
+
+    // ======================= 按路径精确定位（同名元素不点错） =======================
+
+    /**
+     * 按 dump 给出的 path 精确定位：path 形如 "w0/2/5"，"w0" 是第 0 个窗口的 root，
+     * 后面每段是该层子节点索引；兜底 dump 的根是 "a"。
+     *
+     * 为什么需要它：屏幕上一堆「确定」「更多」同名节点时，光靠 text 匹配只能得到「命中 N 个」，
+     * 再按 index 猜——列表滚动、广告插入都会让 index 漂。path 是 UI 树里的绝对位置，最稳。
+     * 代价：path 只在当次界面有效，界面一变就得重新 dump —— 所以支持附带校验条件，对不上就明确报错。
+     */
+    private static AccessibilityNodeInfo findByPath(KeepAlive s, String path) {
+        if (path == null || path.isEmpty()) return null;
+        try {
+            String[] parts = path.split("/");
+            AccessibilityNodeInfo cur;
+            if (parts[0].startsWith("w")) {
+                int wi = Integer.parseInt(parts[0].substring(1));
+                List<AccessibilityWindowInfo> ws = s.getWindows();
+                if (ws == null || wi < 0 || wi >= ws.size()) return null;
+                cur = ws.get(wi).getRoot();
+            } else {
+                cur = s.getRootInActiveWindow();
+            }
+            for (int i = 1; i < parts.length && cur != null; i++) {
+                int idx = Integer.parseInt(parts[i]);
+                if (idx < 0 || idx >= cur.getChildCount()) return null;
+                cur = cur.getChild(idx);
+            }
+            return cur;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** path 命中后，若 spec 还给了 text/id/desc/class 就当校验条件；不符返回原因，符合返回 null */
+    private static String specMismatch(AccessibilityNodeInfo n, JSONObject spec) {
+        String text = spec.optString("text", "");
+        String id = spec.optString("id", "");
+        String desc = spec.optString("desc", "");
+        String cls = spec.optString("class", "");
+        if (!text.isEmpty()) {
+            String t = str(n.getText()), c = str(n.getContentDescription());
+            if (!t.equals(text) && !c.equals(text)) return "的 text 不是「" + text + "」";
+        }
+        if (!desc.isEmpty() && !str(n.getContentDescription()).equals(desc)) {
+            return "的 desc 不是「" + desc + "」";
+        }
+        if (!id.isEmpty() && !id.equals(str(n.getViewIdResourceName()))) {
+            return "的 id 不是「" + id + "」";
+        }
+        if (!cls.isEmpty() && !cls.equals(str(n.getClassName()))) {
+            return "的 class 不是「" + cls + "」";
+        }
+        return null;
     }
 
     // ======================= 线程封装：一律切主线程 =======================

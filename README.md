@@ -137,6 +137,31 @@ python3 catphone_cli.py shot --quality 95          # JPEG 质量（默认 80）
 - 改代码别踩这个坑：`takeScreenshot` 回调给的是包着 `HardwareBuffer` 的
   `Config.HARDWARE` 位图，**这种位图不能直接 `compress()`**，必须先 `copy(ARGB_8888)`。
 
+### 精确定位：`--path` 与 `--class`（同名元素不再点错）
+
+`ui` 输出的每一行现在都带**节点路径**：
+
+```
+[*  ][w2/3 home] Chrome
+[    ][w2/4 home] X
+```
+
+`w2/3` = 第 2 个窗口 root 下的第 3 个子节点。把这个路径直接喂给动作：
+
+```bash
+python3 catphone_cli.py ui click --path w2/3              # 精确定位，不管屏幕上还有几个同名
+python3 catphone_cli.py ui click --path w2/3 --text 微信   # 附带校验：对不上就报错、不点
+python3 catphone_cli.py ui click --class android.widget.TextView --text Telegram
+```
+
+- **`--path` 是绝对位置，最稳**：一屏里好几个「确定」「更多」时，`--text` 只能告诉你「命中 N 个」，
+  再按 `--index` 猜；列表一滚动、插进一条广告，index 就漂了。
+- **代价：path 只在当次界面有效**。界面一变就得重新 `ui` dump。
+  所以强烈建议**带上校验条件**（`--text` / `--id` / `--desc` / `--class`）：
+  路径指到的节点对不上时直接报「界面结构可能变了，重新 dump 再试」，**不会误点**。
+- `--class` 可以单独当匹配条件用（等价于按控件类型找），常与 `--text`/`--contains` 组合缩小范围。
+- 机制参考：ARC MCP 的节点定位也是靠「节点 id + 子索引路径」而不是文字匹配——文字会重名，路径不会。
+
 ### 坐标手势：节点打不到的地方用
 
 ```bash
