@@ -17,6 +17,8 @@ server/hbtest_server.py
 android/catphone.keystore
 # TLS 私钥（公钥 server.crt 可以进）
 server/certs/server.key
+# 证书 SAN 里带主机 IP，不进库；换机器自己跑 ./gen_cert.sh <主机IP> 生成
+server/certs/server.crt
 # 由 preBuild 从 server/certs/server.crt 自动复制生成
 android/assets/catphone_ca.pem
 

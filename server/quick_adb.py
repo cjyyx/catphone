@@ -18,7 +18,7 @@
 用法（catphone/server 下，用项目 venv）：
   .venv/bin/python3 quick_adb.py
   .venv/bin/python3 quick_adb.py --dev <设备名>     # 多机点名（等价 CATPHONE_DEV）
-  .venv/bin/python3 quick_adb.py --ip <手机IP>   # 指定手机 IP（默认取 catphone info 的 wlan0）
+  .venv/bin/python3 quick_adb.py --ip 192.168.1.50  # 指定手机 IP（默认取 catphone info 的 wlan0）
   .venv/bin/python3 quick_adb.py --no-pair          # 只连不配对
   .venv/bin/python3 quick_adb.py --dry-run          # 只跳到页面读状态，不动开关
 

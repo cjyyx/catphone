@@ -2,6 +2,14 @@ plugins {
     id 'com.android.application'
 }
 
+// 敏感项不进仓库：签名口令、默认主机地址都从 local.properties（已 gitignore）或环境变量读
+def lp = new Properties()
+def lpFile = rootProject.file('local.properties')
+if (lpFile.exists()) lpFile.withInputStream { lp.load(it) }
+def ksStorePass = lp.getProperty('catphone.storePassword') ?: System.getenv('CATPHONE_STORE_PASSWORD') ?: ''
+def ksKeyPass = lp.getProperty('catphone.keyPassword') ?: System.getenv('CATPHONE_KEY_PASSWORD') ?: ksStorePass
+def defaultBase = lp.getProperty('catphone.defaultBase') ?: System.getenv('CATPHONE_DEFAULT_BASE') ?: ''
+
 android {
     namespace 'com.cjy.catphone'
     compileSdk 34
@@ -12,6 +20,12 @@ android {
         targetSdk 34
         versionCode 44
         versionName '3.32'
+        // 构建时注入，代码里不写死主机地址；没配就是空串，App 首次打开手填
+        buildConfigField "String", "DEFAULT_BASE", "\"${defaultBase}\""
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     // 沿用老的目录布局，不搬文件：java/ res/ assets/ manifest 都在上一级
@@ -25,12 +39,13 @@ android {
     }
 
     // 必须沿用老 keystore，否则已装的 App 无法覆盖升级（签名冲突）
+    // 口令从 local.properties 读，不进仓库
     signingConfigs {
         release {
             storeFile file('../catphone.keystore')
-            storePassword '<口令>'
+            storePassword ksStorePass
             keyAlias 'catphone'
-            keyPassword '<口令>'
+            keyPassword ksKeyPass
         }
     }
 

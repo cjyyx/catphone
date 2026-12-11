@@ -5,10 +5,81 @@
 
 ---
 
-## 一、怎么装（手机 / HyperOS 必做）
+## 核心功能
+
+给主机上的 AI 用的。AI 拿 CLI 或 WebSocket 就能操作手机，等于一套不用 adb 的 adb。
+
+### 1. 主机 AI 接管手机
+
+手机装 App，主机跑服务端，App 连上来之后 AI 就能用一条命令操作手机。
+
+```bash
+python3 catphone_cli.py devices        # 谁在线
+python3 catphone_cli.py info           # 机型、电量、IP
+python3 catphone_cli.py sh "df -h"     # 跑 shell
+python3 catphone_cli.py ls /sdcard     # 文件
+python3 catphone_cli.py apps           # 应用列表
+```
+
+不需要 adb，不需要手机和主机在同一局域网（App 主动往外连）。
+
+### 2. 自动操作手机
+
+无障碍读屏 + 点节点 + 坐标手势 + 截屏，AI 自己看界面、自己点。
+
+```bash
+python3 catphone_cli.py ui                       # 读当前屏幕（带 w2/3 节点路径）
+python3 catphone_cli.py ui click --path w2/3     # 精确点某个节点
+python3 catphone_cli.py ui click --text 微信      # 按文字点
+python3 catphone_cli.py ui tap 540 1200          # 节点点不到时按坐标点
+python3 catphone_cli.py shot                     # 截屏看画面
+```
+
+### 3. 自动开 adb
+
+无线调试关着、adb 掉线也能自己救回来：无障碍跳到无线调试页 → 开开关 → 读配对码 → 配对 → 连上。
+
+```bash
+python3 catphone_cli.py quickadb            # 全自动
+python3 catphone_cli.py quickadb --dry-run  # 只跳页面看状态，不动开关
+```
+
+### 4. 自动记录通知
+
+每条通知全字段进本地库：标题、正文、多行消息、图标、应用、时间。能查能筛，能按规则拦掉不要的。
+
+```bash
+python3 catphone_cli.py notif              # 最近 50 条
+python3 catphone_cli.py notif query --q 组会
+python3 catphone_cli.py notif stats        # 各 App 条数排行
+```
+
+### 5. 定时锁机
+
+设多个时段，到点自动锁屏。每段独立间隔，跨天也行。
+
+```bash
+python3 catphone_cli.py lock set --on --windows "12:00-13:30@20,23:00-07:00@180"
+python3 catphone_cli.py lock status
+```
+
+### 6. 自动开发新功能并推送安装
+
+主机上的 AI 改代码 → 构建 APK → 推到手机 → 拉起安装器。
+
+```bash
+python3 catphone_cli.py put app.apk /sdcard/Download/app.apk
+python3 catphone_cli.py install /sdcard/Download/app.apk
+```
+
+没有 root 的机器上安装那一步要人在屏幕上点一下确认，其余全自动。
+
+---
+
+## 一、怎么装（HyperOS 必做）
 
 1. 把 `catphone.apk` 传到手机安装（本机可 `adb install`）
-2. 打开 App，填 **主机地址** `https://<主机IP>:7788`（已预填）和 **连接密钥**，点「保存并连接」
+2. 打开 App，填 **主机地址** `https://<主机IP>:7788`（构建时可预填，见「六、构建」）和 **连接密钥**，点「保存并连接」
 3. 依次点亮 App 里的 1~5 号按钮：
 
 | 按钮 | 作用 | 不做的后果 |
@@ -24,7 +95,7 @@
 
 > ⚠️ **无障碍的第 8 项不是可选项**：`ui / screen / shot / ui tap` 全部依赖它。
 > 覆盖升级（同签名覆盖安装）会让 App 进程重启、无障碍服务自动重绑，
-> **实测新属性直接生效、不用手动关开**（2026-12-10 在 13 Pro / Android 16 上验过）。
+> **实测新属性直接生效、不用手动关开**（2026-12-10 在 Android 16 上验过）。
 > 只有在系统没重绑、仍缓存旧 service info 时才报「没有截屏能力」，
 > 那种情况下去「设置 → 无障碍 → catphone」关掉再打开一次。
 
@@ -40,7 +111,7 @@
 装完后在主机上验：
 
 ```bash
-cd ~/webui_work/catphone/server
+cd ~/work/catphone/server
 ./start.sh          # 起服务（已注册 systemd user 开机自启：catphone.service）
 python3 catphone_cli.py devices
 ```
@@ -87,7 +158,7 @@ Android 14+ 禁止后台进程访问相机和麦克风，切 FGS 类型会被
 ## 三、命令
 
 ```bash
-cd ~/webui_work/catphone/server
+cd ~/work/catphone/server
 python3 catphone_cli.py devices            # 谁在线
 python3 catphone_cli.py ls /sdcard         # 列目录
 python3 catphone_cli.py cat /sdcard/x.txt # 读文件
@@ -188,7 +259,7 @@ python3 catphone_cli.py ui pinch 540 1200 2.0      # 以 (540,1200) 为中心双
 
 App 把收到的每条通知**全部字段**落进本地 SQLite（`notify.db`），主机不需要读文件，直接走 WebSocket 查。
 
-**不设条数上限，也不做 prune** —— 存储写满就丢新条，不做任何保护（按用户的决定）。
+**不设条数上限，也不做 prune** —— 存储写满就丢新条，不做任何保护（按设计）。
 单条记录包含：
 
 | 类 | 字段 |
@@ -296,11 +367,11 @@ catphone 的无障碍是独立的带外通道，所以整条链路成立：
 4. 连不上且未禁配对：点「使用配对码配对设备」→ 读 6 位码 + 配对端口 → `adb pair` → 返回重读主端口 → 再连
 
 ```bash
-cd ~/webui_work/catphone/server
+cd ~/work/catphone/server
 .venv/bin/python3 quick_adb.py                # 全流程
 .venv/bin/python3 quick_adb.py --dry-run      # 只跳到页面报状态，不动开关
 .venv/bin/python3 quick_adb.py --no-pair      # 只连，不去点配对码
-.venv/bin/python3 quick_adb.py --ip 10.97.x.x --dev <设备名>
+.venv/bin/python3 quick_adb.py --ip 192.168.1.50 --dev <设备名>
 # 或：python3 catphone_cli.py quickadb（同一个东西）
 ```
 
@@ -332,15 +403,30 @@ cd ~/webui_work/catphone/server
 ## 五、安全
 
 - 服务端只监听 7788，`Bearer token` 在 `~/.secrets/catphone_token`
-- 证书自签 10 年，SAN 含 `<主机IP>`、`<热点网关>`、`127.0.0.1`；APK 里 pin 死这张证书，不信任系统 CA
+- 证书自签 10 年，SAN 由 `./gen_cert.sh <主机IP>` 生成（含该 IP 与 `127.0.0.1`）；APK 里 pin 死这张证书，不信任系统 CA
 - 服务端已开机自启（systemd user unit `catphone.service`），要停用 `systemctl --user stop catphone.service`
 
 ---
 
 ## 六、构建（Gradle）
 
+### 构建前配置（不进仓库）
+
+签名口令和默认主机地址都不写死在代码里，从 `android/local.properties` 读（这个文件已被 `.gitignore` 挡住）：
+
+```properties
+sdk.dir=/你的/android-sdk
+catphone.storePassword=keystore 口令
+catphone.keyPassword=key 口令
+catphone.defaultBase=https://<主机IP>:7788    # 可选：App 首次打开预填这个地址
+```
+
+也可以用环境变量 `CATPHONE_STORE_PASSWORD` / `CATPHONE_KEY_PASSWORD` / `CATPHONE_DEFAULT_BASE`。
+
+没配 `defaultBase` 也能构建，App 装好后在设置页手填地址；没配口令的话签出来是空签名，覆盖升级会失败。
+
 ```bash
-cd ~/webui_work/catphone/android
+cd ~/work/catphone/android
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 ~/opt/gradle-8.7/bin/gradle assembleRelease
 # 产物：app/build/outputs/apk/release/app-release.apk

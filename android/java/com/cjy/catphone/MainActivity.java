@@ -397,7 +397,7 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
         }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         bar.addView(button("加载更多", v -> loadNoti(false)),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        // 「清空全库」已按用户要求移除：删数据只走「过滤 → 清理历史」（按规则、带二次确认）
+        // 「清空全库」已按要求移除：删数据只走「过滤 → 清理历史」（按规则、带二次确认）
         p.addView(bar);
 
         lvNoti = new ListView(this);
@@ -1174,7 +1174,7 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity {
 
         p.addView(label("主机地址（校网 IP，https）"));
         etBase = new EditText(this);
-        etBase.setText(sp.getString("base", "https://<主机IP>:7788"));
+        etBase.setText(sp.getString("base", Prefs.DEFAULT_BASE));
         etBase.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
         p.addView(etBase);
 

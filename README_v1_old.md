@@ -1,13 +1,13 @@
 # catphone —— 主机读写手机（加密、App 主动连）
 
-用户的手机 装一个 App，主机（主机 `<主机IP>`）就能像 adb 一样
+手机装一个 App，主机（`<主机IP>`）就能像 adb 一样
 列目录、读文件、写文件、删文件、拉大文件、跑 shell、看应用列表、拍照、录音。
 
 ## 一、装 App（3 步）
 
-1. 把 `catphone.apk` 传到手机 上装好（WebUI 里下载 / 微信发给自己都行）。
+1. 把 `catphone.apk` 传到手机上装好（WebUI 里下载 / 微信发给自己都行）。
 2. 打开 **catphone**，填两样东西：
-   - 主机地址：`https://<主机IP>:7788`（已经在里面预填好了）
+   - 主机地址：`https://<主机IP>:7788`（构建时可预填）
    - 连接密钥：`<REDACTED-见 ~/.secrets/catphone_token>`
 3. 从上往下把 4 个按钮点一遍（缺一个就少一块能力）：
 
@@ -26,17 +26,17 @@
 ## 二、主机侧开服务
 
 ```bash
-cd ~/webui_work/catphone/server
+cd ~/work/catphone/server
 ./start.sh            # 后台起服务，日志在 server.log
 python3 catphone_cli.py devices     # 看手机连上没有
 ```
 
-**不做开机自启**（按用户规矩，要用的时候手动起）。
+**不做开机自启**（按要求，要用的时候手动起）。
 
 ## 三、怎么用（主机上）
 
 ```bash
-cd ~/webui_work/catphone/server
+cd ~/work/catphone/server
 alias cp="python3 catphone_cli.py"
 
 cp devices                       # 谁在线
@@ -66,7 +66,7 @@ cp clip                          # 读剪贴板（同上）
 cp clip 要写的内容                # 写剪贴板
 ```
 
-## 四、通信与加密（用户问的双工怎么做的）
+## 四、通信与加密（双工是怎么做的）
 
 - **传输**：HTTPS + TLS1.2 起，自签证书，App 里**只信打包进去的那张证书**（pinning），
   系统 CA 一律不认；再叠一层 `Authorization: Bearer <token>` 鉴权。
@@ -94,7 +94,7 @@ cp clip 要写的内容                # 写剪贴板
 ## 六、文件都在哪
 
 ```
-~/webui_work/catphone/
+~/work/catphone/
   server/
     catphone_server.py   服务端（TLS + 会话 + 命令队列 + blob 通道）
     catphone_cli.py      主机侧命令行（catphone 的 adb）

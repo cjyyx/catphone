@@ -58,11 +58,12 @@ PY
 
 echo "[6/6] 签名"
 KS=catphone.keystore
+KS_PASS="${CATPHONE_STORE_PASSWORD:?请先 export CATPHONE_STORE_PASSWORD}"
 if [ ! -f "$KS" ]; then
   keytool -genkeypair -keystore "$KS" -alias catphone -keyalg RSA -keysize 2048 \
-    -validity 10000 -storepass <口令> -keypass <口令> -dname "CN=CatPhone, O=CatPhone" 2>/dev/null
+    -validity 10000 -storepass "$KS_PASS" -keypass "$KS_PASS" -dname "CN=CatPhone" 2>/dev/null
 fi
-"$BT/apksigner" sign --ks "$KS" --ks-pass pass:<口令> --key-pass pass:<口令> \
+"$BT/apksigner" sign --ks "$KS" --ks-pass pass:"$KS_PASS" --key-pass pass:"$KS_PASS" \
   --out "$OUT/catphone.apk" "$OUT/app-aligned.apk"
 "$BT/apksigner" verify "$OUT/catphone.apk" && echo "签名 OK"
 ls -lh "$OUT/catphone.apk"

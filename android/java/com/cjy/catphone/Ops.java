@@ -161,7 +161,7 @@ public class Ops {
             if (n < 0) return err("清理失败");
             return ok(new JSONObject().put("deleted", n).put("rules", rules.size()));
         }
-        // 「清空全库」接口已按用户要求移除，删数据只能走 notify.purge（按规则）
+        // 「清空全库」接口已按要求移除，删数据只能走 notify.purge（按规则）
         if ("ui.dump".equals(op)) {
             // 全量 UI 树：所有节点 + 状态位 + 动作表 + 窗口层
             JSONObject ui = KeepAlive.dumpUiBlocking();

@@ -197,7 +197,7 @@ public class NotifyDb extends SQLiteOpenHelper {
 
             db.insertOrThrow("noti", null, v);
         } catch (Throwable ignored) {
-            // 写失败（比如存储满）就丢这一条：按用户的要求不做任何保护
+            // 写失败（比如存储满）就丢这一条：按要求不做任何保护
         }
     }
 
