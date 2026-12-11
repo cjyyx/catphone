@@ -76,3 +76,7 @@ android/   手机 App（Java）
 server/    主机服务端 + CLI（Python）
 docs/      详细文档
 ```
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
