@@ -7,12 +7,14 @@
 
 ## 一、安装与权限
 
+> 📶 **网络前提**：手机必须能访问到主机地址（`https://<主机IP>:7788`）——同一局域网，或者经热点 / mesh 路由过去。内网 IP 公网直连不了。
+
 1. 把 `catphone.apk` 传到手机安装（本机可 `adb install`）
 2. 打开 App，填 **主机地址** `https://<主机IP>:7788`（构建时可预填，见「九、构建」）和 **连接密钥**，点「保存并连接」
 3. 依次点亮 App 里的 1~5 号按钮：
 
 | 按钮 | 作用 | 不做的后果 |
-|---|---|---|
+| --- | --- | --- |
 | 1. 运行时权限 | 相机/录音/短信/联系人/存储/通知 | 相机录音直接报 SecurityException |
 | 2. 所有文件访问 | 整盘读写 | 只能看自己目录 |
 | 3. 通知使用权 | 读别的 App 的通知 | `notify.list` 空 |
@@ -193,7 +195,7 @@ App 把收到的每条通知**全部字段**落进本地 SQLite（`notify.db`）
 单条记录包含：
 
 | 类 | 字段 |
-|---|---|
+| --- | --- |
 | 基本 | `ts` 时间、`pkg` 包名、`app` 应用名、`nid`、`tag`、`key` |
 | 文本 | `title`、`text`、`big`（bigText）、`sub`、`info`、`summary`、`ticker` |
 | 多行 | `text_lines`（InboxStyle / MessagingStyle 的所有行）、`messages`（会话 JSON：发送者+时间+内容） |
@@ -241,6 +243,8 @@ App 内的「通知」页支持：**每行显示应用图标**、点按精确跳
 ---
 
 ## 六、定时锁定
+
+用途是**强制健康使用手机**：到点就锁，不靠自律。
 
 「锁定」页可以设**多个时段**（例如午休 12:00–13:30 + 夜里 23:00–07:00），每段独立支持跨天；
 开始和结束选成同一时刻表示全天。**任一时段命中就锁**，区间是半开的（结束那一刻本身不算在内）。
@@ -317,10 +321,30 @@ cd ~/work/catphone/server
 
 ---
 
-## 八、已知限制（如实）
+## 八、自更新安装
+
+主机上的 AI 改完代码后，把新包推到手机装上去：
+
+```bash
+cd ~/work/catphone/android
+~/opt/gradle-8.7/bin/gradle assembleRelease
+cd ../server
+python3 catphone_cli.py put ../android/app/build/outputs/apk/release/app-release.apk /sdcard/Download/catphone.apk
+python3 catphone_cli.py install /sdcard/Download/catphone.apk
+```
+
+- `install` 只是把包交给系统安装器（走 `content://` Provider），**默认要人在屏幕上点一下确认**
+- 有 adb 的时候可以 `adb install -r` 直接装，不用点
+- 覆盖安装必须同签名：沿用原来的 `catphone.keystore`，换钥匙会 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`
+- 装完 App 进程重启，通道几秒内自动重连；无障碍会自动重绑，不用手动关开
+- 授权了设备管理器的，卸载前要先去设置里取消激活
+
+---
+
+## 九、已知限制（如实）
 
 | 项 | 状态 |
-|---|---|
+| --- | --- |
 | 灭屏在线 | **需要手动设「无限制」**；否则灭屏约 20 秒被 MIUI 冻结。唤醒后几秒自动重连 |
 | 后台读短信/联系人/通话/剪贴板 | Android 15/16 硬限制，必须 App 在前台，命令会直接返回提示 |
 | 超大文件 | 下发到手机的文件在内存里攒完再落盘，几百 MB 以上要留意 |
@@ -331,7 +355,7 @@ cd ~/work/catphone/server
 
 ---
 
-## 九、构建（Gradle）
+## 十、构建（Gradle）
 
 ### 构建前配置（不进仓库）
 
@@ -365,7 +389,7 @@ export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 
 ---
 
-## 十、安全
+## 十一、安全
 
 - 服务端 7788 给手机连（局域网可达，靠 TLS + token），CLI 口 7789 只监听 `127.0.0.1`
 - `Bearer token` 在 `~/.secrets/catphone_token`，权限 600，首次启动自动生成
