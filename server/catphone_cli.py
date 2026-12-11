@@ -30,6 +30,10 @@ catphone CLI —— 在主机上操作手机（像 adb 一样用）。走本机�
   catphone_cli.py ui click --path w2/3                    # 按路径精确定位（同名元素不点错）
   catphone_cli.py ui click --path w2/3 --text 确定         # 路径 + 校验，对不上就报错不点
   catphone_cli.py ui click --class android.widget.Button  # 按控件类型匹配
+  catphone_cli.py intent start <action> [--data U] [--pkg P] [--cls C] [--extra k=v] [--flag NAME]  # 跳任意界面
+  catphone_cli.py intent resolve <action>          # 只解析不启动，看谁来接这个 action
+  catphone_cli.py settings get [global|secure|system] <key>   # 只读一条系统设置
+  catphone_cli.py quickadb [--no-pair] [--dry-run] [--ip A] [--dev 名字]  # 无障碍开无线调试并 adb 连上
 
 服务端地址可用 CATPHONE_CLI_ADDR 覆盖（默认 ws://127.0.0.1:7789）
 """
@@ -165,6 +169,61 @@ async def run(argv):
         if a == "log":
             for line in (await c.call("log"))["log"][-40:]:
                 print(line)
+            return 0
+
+        if a in ("intent", "quickadb"):
+            # intent：通用跳转（任何 action/component，含 MIUI 的 Settings 子页）
+            if a == "intent":
+                sub = args[0] if args and not args[0].startswith("-") else "start"
+                rest = args[1:] if args and not args[0].startswith("-") else args
+                if sub not in ("start", "resolve"):
+                    die("用法：intent start|resolve <action> [--data U] [--pkg P] [--cls C] [--extra k=v ...] [--flag NAME]")
+                payload = {"dry": sub == "resolve"}
+                extras = {}
+                i = 0
+                while i < len(rest):
+                    t = rest[i]
+                    if t in ("--data", "--pkg", "--cls", "--category") and i + 1 < len(rest):
+                        payload[t[2:]] = rest[i + 1]; i += 2
+                    elif t == "--extra" and i + 1 < len(rest):
+                        k, _, v = rest[i + 1].partition("=")
+                        extras[k] = v; i += 2
+                    elif t == "--flag" and i + 1 < len(rest):
+                        fn = payload.get("flag_names") or []
+                        fn.append(rest[i + 1])
+                        payload["flag_names"] = fn
+                        i += 2
+                    elif t.startswith("-"):
+                        i += 1
+                    else:
+                        payload.setdefault("action", t); i += 1
+                if extras:
+                    payload["extras"] = extras
+                r = await c.call("intent.start", payload, timeout=30)
+                if not r.get("ok"):
+                    die("失败：" + str(r.get("error")))
+                print(json.dumps(r["data"], ensure_ascii=False, indent=2))
+                return 0
+            # quickadb：全走无障碍把无线调试打开并连上（不需要事先有 adb）
+            import quick_adb
+            return await quick_adb.run_with(c, args)
+
+        if a in ("settings", "sysget"):
+            rest = [x for x in args if not x.startswith("-")]
+            if rest and rest[0] in ("get", "read"):   # 兼容 `settings get global k`
+                rest = rest[1:]
+            ns, key = "global", ""
+            if len(rest) == 1:
+                ns, key = "global", rest[0]
+            elif len(rest) >= 2:
+                ns, key = rest[0], rest[1]
+            else:
+                die("用法：settings get [global|secure|system] <key>")
+            r = await c.call("sys.get", {"ns": ns, "key": key}, timeout=30)
+            if not r.get("ok"):
+                die("失败：" + str(r.get("error")))
+            v = r["data"].get("value")
+            print(f"{ns}/{key} = {'(未设置)' if v is None else v}")
             return 0
 
         if a == "ls":

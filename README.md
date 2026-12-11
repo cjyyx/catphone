@@ -109,6 +109,10 @@ python3 catphone_cli.py shot [路径] --width 720     # 截屏（无障碍自带
 python3 catphone_cli.py ui tap 540 1200             # 坐标点击（无节点可点时用）
 python3 catphone_cli.py ui swipe 540 1600 540 600   # 坐标滑动
 python3 catphone_cli.py ui pinch 540 1200 2.0       # 双指放大（倍率 <1 = 捏合缩小）
+python3 catphone_cli.py intent start <action> [--data U] [--pkg P] [--cls C] [--extra k=v] [--flag NAME]
+python3 catphone_cli.py intent resolve <action>     # 只解析不启动：看谁接这个 action
+python3 catphone_cli.py settings get [global|secure|system] <key>   # 只读一条设置
+python3 catphone_cli.py quickadb                    # 无障碍开无线调试 → adb 连上（不需要事先有 adb）
 ```
 
 `python3 test_all.py` 跑 16 项回归。
@@ -257,6 +261,57 @@ python3 catphone_cli.py lock set --on --windows "12:00-13:30@20,23:00-07:00@180"
 python3 catphone_cli.py lock set --off                                 # 只改开关，时段与间隔保留
 python3 catphone_cli.py lock set --interval 45                         # 只把所有段改成同一间隔
 ```
+
+---
+
+## 三之三、跳任意界面 + 快速 adb（v4）
+
+两块新东西，都是为了让「手机上没好 adb 的时候」还能把手机弄回来。
+
+### 1. `intent.start`：通用跳转
+
+不像 `start <包名>` 只能拉起首页，这个把 Intent 全透传：`action` / `data` / `pkg` / `cls` / `category`
+/ `extras` / `flags`（还有 `dry:true` 只解析不启动，用来确认某个组件/action 有没有接收者）。
+
+```bash
+python3 catphone_cli.py intent start android.settings.WIFI_SETTINGS
+python3 catphone_cli.py intent start --cls com.android.settings/.SubSettings \
+        --extra ":settings:show_fragment=com.android.settings.development.WirelessDebuggingFragment"
+python3 catphone_cli.py intent resolve --data "package:com.tencent.mm"
+```
+
+**Fragment 页也能直达（关键发现）**：`dumpsys package com.android.settings` 里查不到「无线调试」，
+因为它不是 Activity 而是 `com.android.settings.development.WirelessDebuggingFragment`。
+但 Settings 的 `SubSettings` 认 AOSP 的 `:settings:show_fragment` 参数，所以一条 intent 就能跳进去，
+不用「开发者选项 → 滚十几屏 → 点无线调试」。小米 HyperOS 实测可用。
+
+### 2. `quickadb`：从「无线调试关着、adb 掉线」到「adb 连上」
+
+无线调试一关（重启手机 / 手动关 / 配对过期），主机就没有 adb；而打开它只能点界面 —— 死锁。
+catphone 的无障碍是独立的带外通道，所以整条链路成立：
+
+1. `intent.start` 直达无线调试 Fragment 页（失败才退回「开发者选项 + 滚列表」老路）
+2. `sys.get global adb_wifi_enabled` 看状态；没开就点那个 `android.widget.Switch`，点完再复核一次
+3. 读屏抓「IP 地址和端口」的主端口 → `adb connect` → 用 `adb devices` 校验真的是 `device`
+4. 连不上且未禁配对：点「使用配对码配对设备」→ 读 6 位码 + 配对端口 → `adb pair` → 返回重读主端口 → 再连
+
+```bash
+cd ~/webui_work/catphone/server
+.venv/bin/python3 quick_adb.py                # 全流程
+.venv/bin/python3 quick_adb.py --dry-run      # 只跳到页面报状态，不动开关
+.venv/bin/python3 quick_adb.py --no-pair      # 只连，不去点配对码
+.venv/bin/python3 quick_adb.py --ip 10.97.x.x --dev <设备名>
+# 或：python3 catphone_cli.py quickadb（同一个东西）
+```
+
+退出码 0 = 已连上；1 = 失败，末行 `err=` 说明卡在哪一步（不会乱点）。
+
+**抗脆设计**：点击走「节点路径 → 文字 → 坐标」三级兜底；滚动优先对可滚动容器发 `scroll_forward`，
+没有容器才按坐标滑；`path` 过期就重新 dump 按文字重新定位；开关状态一律用 `sys.get` 复核，
+不信界面文字（避免把「已开」当「没开」重复点，把开关又点关掉）。
+
+**已知边界**：配对码只存在于界面弹窗里，所以配对那步必须靠无障碍读屏；Flutter/自绘界面读不到节点时
+这条路会失败（报 err），只能靠坐标手势或人手动点。
 
 ---
 

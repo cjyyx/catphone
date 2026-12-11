@@ -88,6 +88,11 @@ public class Ops {
         if ("app.uninstall".equals(op)) return appUninstall(ctx, a);
         if ("app.install".equals(op)) return appInstall(ctx, a);
         if ("sh.exec".equals(op)) return shExec(a);
+        // 通用「跳到任意界面」：action / data / component / extras / flags 全透传
+        if ("intent.start".equals(op)) return intentStart(ctx, a);
+        // 只读 Settings（global/secure/system）：查 adb_wifi_enabled 这类状态，不用无权限
+        if ("sys.get".equals(op)) return sysGet(ctx, a);
+
         if ("info".equals(op)) return info(ctx);
         // 通知历史库（落盘在手机本地，主机远程查）
         if ("notify.list".equals(op)) return ok(NotifyDb.get(ctx).query(new JSONObject().put("limit", a.optInt("limit", 100))));
@@ -562,6 +567,115 @@ public class Ops {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
         ctx.startActivity(i);
         return ok(new JSONObject().put("path", f.getAbsolutePath()).put("note", "已拉起系统安装器，需要你确认"));
+    }
+
+    // ---------- 通用跳转（任意界面） ----------
+    /**
+     * intent.start —— 把主机下发的 Intent 原样发出去，用来跳任意界面/拉起任意 App 组件。
+     *
+     * args:
+     *   action   "android.settings.APPLICATION_DEVELOPMENT_SETTINGS"
+     *   data     "package:xxx" / "https://…"（可选）
+     *   pkg      限定包名（可选，单独用时等于 setPackage）
+     *   cls      "com.android.settings/.SubSettings" 或 "包名/全类名"（可选，给了就 setComponent）
+     *   category 追加分类（可选）
+     *   extras   {"k":"v","n":123,"b":true}（可选，按值类型自动 int/long/bool/string）
+     *   flags    整数（可选）
+     *   flag_names  ["NEW_TASK","CLEAR_TOP","CLEAR_TASK","NO_ANIMATION","TASK_ON_HOME","REORDER_TO_FRONT"]
+     *   dry      true = 只解析不启动，回报能不能找到接收者（排查 MIUI 组件名时用）
+     */
+    static JSONObject intentStart(Context ctx, JSONObject a) throws Exception {
+        Intent i = new Intent();
+        String act = a.optString("action", "");
+        if (!act.isEmpty()) i.setAction(act);
+        String data = a.optString("data", "");
+        if (!data.isEmpty()) i.setData(Uri.parse(data));
+
+        String pkg = a.optString("pkg", "");
+        String cls = a.optString("cls", "");
+        if (!cls.isEmpty()) {
+            android.content.ComponentName cn = cls.contains("/")
+                    ? android.content.ComponentName.unflattenFromString(cls)
+                    : new android.content.ComponentName(pkg, cls);
+            if (cn == null) return err("component 解析失败: " + cls);
+            i.setComponent(cn);
+        } else if (!pkg.isEmpty()) {
+            i.setPackage(pkg);
+        }
+
+        String cat = a.optString("category", "");
+        if (!cat.isEmpty()) i.addCategory(cat);
+
+        int flags = a.optInt("flags", 0);
+        JSONArray fn = a.optJSONArray("flag_names");
+        if (fn != null) {
+            for (int k = 0; k < fn.length(); k++) flags |= flagOf(fn.optString(k, ""));
+        }
+        i.addFlags(flags | Intent.FLAG_ACTIVITY_NEW_TASK);
+
+        JSONObject ex = a.optJSONObject("extras");
+        if (ex != null) {
+            java.util.Iterator<String> it = ex.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                Object v = ex.opt(k);
+                if (v instanceof Boolean) i.putExtra(k, (Boolean) v);
+                else if (v instanceof Integer) i.putExtra(k, (Integer) v);
+                else if (v instanceof Long) i.putExtra(k, (Long) v);
+                else if (v instanceof Double) i.putExtra(k, (Double) v);
+                else i.putExtra(k, String.valueOf(v));
+            }
+        }
+
+        JSONObject d = new JSONObject();
+        d.put("action", i.getAction() == null ? "" : i.getAction());
+        d.put("data", i.getDataString() == null ? "" : i.getDataString());
+        d.put("component", i.getComponent() == null ? "" : i.getComponent().flattenToString());
+        d.put("pkg", i.getPackage() == null ? "" : i.getPackage());
+        d.put("flags", i.getFlags());
+
+        boolean dry = a != null && a.optBoolean("dry", false);
+        if (dry) {
+            android.content.pm.ResolveInfo ri = ctx.getPackageManager().resolveActivity(i, 0);
+            d.put("resolved", ri == null || ri.activityInfo == null ? ""
+                    : ri.activityInfo.packageName + "/" + ri.activityInfo.name);
+            d.put("started", false);
+            return ok(d);
+        }
+
+        ctx.startActivity(i);
+        d.put("started", true);
+        return ok(d);
+    }
+
+    private static int flagOf(String name) {
+        if (name == null) return 0;
+        switch (name.trim().toUpperCase()) {
+            case "NEW_TASK": return Intent.FLAG_ACTIVITY_NEW_TASK;
+            case "CLEAR_TOP": return Intent.FLAG_ACTIVITY_CLEAR_TOP;
+            case "CLEAR_TASK": return Intent.FLAG_ACTIVITY_CLEAR_TASK;
+            case "SINGLE_TOP": return Intent.FLAG_ACTIVITY_SINGLE_TOP;
+            case "NO_ANIMATION": return Intent.FLAG_ACTIVITY_NO_ANIMATION;
+            case "TASK_ON_HOME": return Intent.FLAG_ACTIVITY_TASK_ON_HOME;
+            case "REORDER_TO_FRONT": return Intent.FLAG_ACTIVITY_REORDER_TO_FRONT;
+            case "EXCLUDE_FROM_RECENTS": return Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS;
+            default: return 0;
+        }
+    }
+
+    /** sys.get —— 只读一条 Settings 值（不需要任何权限）。value 为 null 表示没设置过。 */
+    static JSONObject sysGet(Context ctx, JSONObject a) throws Exception {
+        String ns = a.optString("ns", "global");
+        String key = a.getString("key");
+        String v;
+        if ("secure".equals(ns)) v = Settings.Secure.getString(ctx.getContentResolver(), key);
+        else if ("system".equals(ns)) v = Settings.System.getString(ctx.getContentResolver(), key);
+        else v = Settings.Global.getString(ctx.getContentResolver(), key);
+        JSONObject d = new JSONObject();
+        d.put("ns", ns);
+        d.put("key", key);
+        d.put("value", v == null ? JSONObject.NULL : v);
+        return ok(d);
     }
 
     // ---------- shell / 系统
